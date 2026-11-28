@@ -11,7 +11,7 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 /**
  * saveSkip's mixin (RegionFileStorageMixin) applies only with -Dmcopt.chunk.saveSkip=true|probe, so by default nothing changes.
  * It steps aside when C2ME is loaded (C2ME writes region files through its own storage thread, never through the hooked call).
- * Vanilla and Fabric classes only: a build without Sodium carries this config as is.
+ * Vanilla and Fabric storage classes only: this mixin is independent of Sodium.
  */
 public final class ChunkIoMixinPlugin implements IMixinConfigPlugin {
 	static {

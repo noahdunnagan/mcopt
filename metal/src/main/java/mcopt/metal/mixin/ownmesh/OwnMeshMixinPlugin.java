@@ -8,8 +8,8 @@ import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
 /**
- * Our own mesher's mixins apply only with -Dmcopt.own=true, without Sodium, and with -Dmcopt.own.mesh=true|verify
- * or -Dmcopt.own.mesh.stats=true. Otherwise the game is byte-for-byte what it is without them.
+ * Our own mesher's mixins apply only with -Dmcopt.own=true, on the Metal backend, without Sodium, and with
+ * -Dmcopt.own.mesh=true|verify or -Dmcopt.own.mesh.stats=true. Otherwise the game is byte-for-byte what it is without them.
  */
 public final class OwnMeshMixinPlugin implements IMixinConfigPlugin {
 	static {
@@ -18,7 +18,8 @@ public final class OwnMeshMixinPlugin implements IMixinConfigPlugin {
 
 	private static final String MODE = System.getProperty("mcopt.own.mesh", "false");
 	private static final boolean MESH = "true".equals(MODE) || "verify".equals(MODE);
-	private static final boolean ENABLED = Boolean.getBoolean("mcopt.own") && !FabricLoader.getInstance().isModLoaded("sodium")
+	private static final boolean ENABLED = Boolean.getBoolean("mcopt.own") && mcopt.metal.Profile.metalRendererEnabled()
+		&& !FabricLoader.getInstance().isModLoaded("sodium")
 		&& (MESH || Boolean.getBoolean("mcopt.own.mesh.stats"));
 
 	@Override
