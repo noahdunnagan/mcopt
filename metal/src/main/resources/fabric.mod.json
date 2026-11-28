@@ -2,7 +2,7 @@
 	"schemaVersion": 1,
 	"id": "mcopt-metal",
 	"version": "${version}",
-	"name": "mcopt",
+	"name": "Ultra-Apple",
 	"description": "Apple Metal renderer with optional OpenGL and Vulkan compatibility for shader mods.",
 	"license": ["Apache-2.0"],
 	"authors": ["Noah Dunnagan"],

@@ -54,12 +54,12 @@ final class PlatformCheck {
 		tree.addButton(Localization.format("gui.button.copyError"), FabricStatusTree.FabricBasicButtonType.CLICK_MANY).withClipboard(message);
 	}
 
-	/** The mod's name from its fabric.mod.json (what Fabric's own dialogs call it): builds differ ("mcopt", "mcopt Metal"). */
+	/** The mod's name from its fabric.mod.json (what Fabric's own dialogs call it). */
 	private static String modName() {
 		try {
-			return FabricLoader.getInstance().getModContainer("mcopt-metal").map(c -> c.getMetadata().getName()).orElse("mcopt Metal");
+			return FabricLoader.getInstance().getModContainer("mcopt-metal").map(c -> c.getMetadata().getName()).orElse("Ultra-Apple");
 		} catch (Throwable t) {
-			return "mcopt Metal";
+			return "Ultra-Apple";
 		}
 	}
 

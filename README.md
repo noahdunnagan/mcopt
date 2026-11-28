@@ -1,7 +1,7 @@
-# mcopt
+# Ultra-Apple
 
 > [!NOTE]
-> mcopt no longer requires Sodium 🎉
+> Ultra-Apple no longer requires Sodium 🎉
 
 A Minecraft performance mod for Apple Silicon Macs. Since 0.3.0-alpha.1 it draws the world with its own Metal renderer.
 **Very much alpha:** expect bugs, and back up your worlds.
@@ -16,21 +16,21 @@ A Minecraft performance mod for Apple Silicon Macs. Since 0.3.0-alpha.1 it draws
 
 1. Install Fabric for Minecraft 26.3: https://fabricmc.net/use/installer/ (or in Prism Launcher: new instance, 26.3,
    loader Fabric).
-2. Download the mcopt jar from [Releases](../../releases).
+2. Download the Ultra-Apple jar from [Releases](../../releases).
 3. Put it in `~/Library/Application Support/minecraft/mods`. Create the `mods` folder if it's missing
    (Finder: Go > Go to Folder). In Prism: Edit the instance > Mods > Add file.
 4. Start Minecraft with the Fabric profile.
 
-Sodium is optional and does not by itself disable mcopt's Metal renderer. For shader packs, install Iris with its required
-matching Sodium version, or Vitrail with matching Sodium and Fabric API. mcopt selects OpenGL when Iris is present and
+Sodium is optional and does not by itself disable Ultra-Apple's Metal renderer. For shader packs, install Iris with its required
+matching Sodium version, or Vitrail with matching Sodium and Fabric API. Ultra-Apple selects OpenGL when Iris is present and
 prefers Vulkan when Vitrail is present. If both shader mods are installed, Iris is chosen by default; set
 `mcopt.compat.backend=vulkan` in
 `config/mcopt.properties` to choose Vitrail. For another OpenGL-only mod, set `mcopt.compat.backend=opengl` (the older
 `mcopt.compat.opengl=true` setting also works). Iris and Distant Horizons configured for OpenGL select that backend
-automatically. Without a shader mod or compatibility setting, mcopt uses its Metal renderer by default. mcopt itself does
+automatically. Without a shader mod or compatibility setting, Ultra-Apple uses its Metal renderer by default. The mod itself does
 not require Fabric API; Vitrail and some other mods do.
 
-To check it's working: press F3 (fn + F3 on a Mac keyboard); the bottom right says `Metal 3 (mcopt)`.
+To check it's working: press F3 (fn + F3 on a Mac keyboard); the bottom right says `Metal 3 (Ultra-Apple)`.
 
 Shows an fps counter in the top-left corner (hidden with F1 or F3; fn + F1 or fn + F3 on a Mac keyboard).
 
@@ -42,9 +42,9 @@ Shows an fps counter in the top-left corner (hidden with F1 or F3; fn + F1 or fn
 2. Put the shader pack `.zip` in the instance's `shaderpacks` folder.
 3. Select it in Iris's Shader Packs page or Vitrail's page in Video Settings.
 
-mcopt detects Iris and Vitrail at startup and chooses the backend each one needs. If both are installed, Iris is selected
+Ultra-Apple detects Iris and Vitrail at startup and chooses the backend each one needs. If both are installed, Iris is selected
 by default; set `mcopt.compat.backend=vulkan` in `config/mcopt.properties` to use Vitrail. Restart Minecraft after changing
-that setting. Shader packs currently use Minecraft's OpenGL or Vulkan renderer, so mcopt's native Metal renderer is off
+that setting. Shader packs currently use Minecraft's OpenGL or Vulkan renderer, so Ultra-Apple's native Metal renderer is off
 while they are active.
 
 ## Settings
@@ -70,14 +70,14 @@ For the most fps: Options > Video Settings, VSync off and Max Framerate Unlimite
 
 ## Known issues
 
-- Iris needs Minecraft's OpenGL backend; Vitrail needs Vulkan. mcopt disables its Metal renderer for either route while
+- Iris needs Minecraft's OpenGL backend; Vitrail needs Vulkan. Ultra-Apple disables its Metal renderer for either route while
   keeping backend-independent optimizations. Set `mcopt.compat.backend=opengl` or `vulkan` to choose manually. The Iris
   route uses only OpenGL so Minecraft cannot silently fall back to Vulkan after OpenGL fails. The Vitrail route tries
-  Vulkan first and keeps Minecraft's OpenGL fallback. `mcopt.metal=false` alone disables mcopt's renderer but leaves
+  Vulkan first and keeps Minecraft's OpenGL fallback. `mcopt.metal=false` alone disables Ultra-Apple's renderer but leaves
   Minecraft's backend order unchanged. `mcopt.metal=true` overrides automatic compatibility selection.
-- Iris and Vitrail shader packs use Minecraft's OpenGL or Vulkan path; shader packs do not currently run on mcopt's native
+- Iris and Vitrail shader packs use Minecraft's OpenGL or Vulkan path; shader packs do not currently run on Ultra-Apple's native
   Metal renderer.
-- Distant Horizons runs on the Metal renderer next to mcopt's own terrain. With DH set to its OpenGL renderer, mcopt
+- Distant Horizons runs on the Metal renderer next to Ultra-Apple's own terrain. With DH set to its OpenGL renderer, Ultra-Apple
   switches its renderer off for it.
 - Far terrain is experimental. On Macs with fewer than 10 GPU cores, it costs most of the fps.
 
@@ -92,4 +92,4 @@ For the most fps: Options > Video Settings, VSync off and Max Framerate Unlimite
 
 ## Licence and credits
 
-[Apache License 2.0](LICENSE). Keep the [NOTICE](NOTICE) file with any copy, and credit mcopt.
+[Apache License 2.0](LICENSE). Keep the [NOTICE](NOTICE) file with any copy, and credit the Ultra-Apple contributors.
