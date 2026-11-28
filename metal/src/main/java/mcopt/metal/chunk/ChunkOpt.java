@@ -37,7 +37,7 @@ import java.util.Map;
 public final class ChunkOpt {
 	private ChunkOpt() { }
 
-	public static final String SAVE_SKIP = mcopt.metal.chunkio.ChunkIo.SAVE_SKIP; // saveSkip lives in mcopt.metal.chunkio (no Sodium)
+	public static final String SAVE_SKIP = mcopt.metal.chunkio.ChunkIo.SAVE_SKIP; // saveSkip lives in mcopt.metal.chunkio (vanilla storage path)
 	public static final boolean SAVE_SKIP_ON = mcopt.metal.chunkio.ChunkIo.SAVE_SKIP_ON;
 	public static final boolean SAVE_PROBE = mcopt.metal.chunkio.ChunkIo.SAVE_PROBE;
 	public static final java.util.Set<String> MESH = meshSet(prop("mesh"));

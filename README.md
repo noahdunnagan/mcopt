@@ -21,12 +21,31 @@ A Minecraft performance mod for Apple Silicon Macs. Since 0.3.0-alpha.1 it draws
    (Finder: Go > Go to Folder). In Prism: Edit the instance > Mods > Add file.
 4. Start Minecraft with the Fabric profile.
 
-Sodium isn't needed anymore: mcopt won't start alongside it, so take Sodium out of that folder if it's there. Fabric API
-isn't required; keep it if your other mods need it.
+Sodium is optional and does not by itself disable mcopt's Metal renderer. For shader packs, install Iris with its required
+matching Sodium version, or Vitrail with matching Sodium and Fabric API. mcopt selects OpenGL when Iris is present and
+prefers Vulkan when Vitrail is present. If both shader mods are installed, Iris is chosen by default; set
+`mcopt.compat.backend=vulkan` in
+`config/mcopt.properties` to choose Vitrail. For another OpenGL-only mod, set `mcopt.compat.backend=opengl` (the older
+`mcopt.compat.opengl=true` setting also works). Iris and Distant Horizons configured for OpenGL select that backend
+automatically. Without a shader mod or compatibility setting, mcopt uses its Metal renderer by default. mcopt itself does
+not require Fabric API; Vitrail and some other mods do.
 
 To check it's working: press F3 (fn + F3 on a Mac keyboard); the bottom right says `Metal 3 (mcopt)`.
 
 Shows an fps counter in the top-left corner (hidden with F1 or F3; fn + F1 or fn + F3 on a Mac keyboard).
+
+## Shader packs
+
+1. For OpenGL, install [Iris](https://modrinth.com/mod/iris) with its required matching [Sodium](https://modrinth.com/mod/sodium).
+   For Vulkan, install [Vitrail](https://modrinth.com/mod/vitrail-shaders), matching Sodium, and [Fabric API](https://modrinth.com/mod/fabric-api).
+   Use versions built for Minecraft 26.3.
+2. Put the shader pack `.zip` in the instance's `shaderpacks` folder.
+3. Select it in Iris's Shader Packs page or Vitrail's page in Video Settings.
+
+mcopt detects Iris and Vitrail at startup and chooses the backend each one needs. If both are installed, Iris is selected
+by default; set `mcopt.compat.backend=vulkan` in `config/mcopt.properties` to use Vitrail. Restart Minecraft after changing
+that setting. Shader packs currently use Minecraft's OpenGL or Vulkan renderer, so mcopt's native Metal renderer is off
+while they are active.
 
 ## Settings
 
@@ -51,9 +70,13 @@ For the most fps: Options > Video Settings, VSync off and Max Framerate Unlimite
 
 ## Known issues
 
-- Mods that require Sodium (for example Better Block Entities or Iris) can't be used with this build.
-- Mods that call OpenGL directly can't draw on the Metal backend. To switch mcopt's renderer off, add
-  `mcopt.metal=false` to `config/mcopt.properties` (or launch with `-Dmcopt.metal=false`).
+- Iris needs Minecraft's OpenGL backend; Vitrail needs Vulkan. mcopt disables its Metal renderer for either route while
+  keeping backend-independent optimizations. Set `mcopt.compat.backend=opengl` or `vulkan` to choose manually. The Iris
+  route uses only OpenGL so Minecraft cannot silently fall back to Vulkan after OpenGL fails. The Vitrail route tries
+  Vulkan first and keeps Minecraft's OpenGL fallback. `mcopt.metal=false` alone disables mcopt's renderer but leaves
+  Minecraft's backend order unchanged. `mcopt.metal=true` overrides automatic compatibility selection.
+- Iris and Vitrail shader packs use Minecraft's OpenGL or Vulkan path; shader packs do not currently run on mcopt's native
+  Metal renderer.
 - Distant Horizons runs on the Metal renderer next to mcopt's own terrain. With DH set to its OpenGL renderer, mcopt
   switches its renderer off for it.
 - Far terrain is experimental. On Macs with fewer than 10 GPU cores, it costs most of the fps.
@@ -61,7 +84,7 @@ For the most fps: Options > Video Settings, VSync off and Max Framerate Unlimite
 ## Plans
 
 - Far terrain on by default, with tiers for smaller Macs
-- Our own shaders (BSL-level) as an option
+- Native Metal shader-pack support
 - Faster world generation (native noise, bit-exact)
 - More exact server-tick and chunk optimizations, held for later alphas
 - Faster startup

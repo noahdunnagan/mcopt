@@ -9,8 +9,8 @@ import java.util.concurrent.atomic.LongAdder;
 /**
  * -Dmcopt.chunk.saveSkip=true|probe (C2): a chunk, entity or POI region write whose bytes equal what the region file already
  * holds, apart from the root LastUpdate stamp, is skipped ({@code true}); {@code probe} compares and counts but always writes.
- * Its own package and mixin config (mcopt-metal-chunkio.mixins.json, ChunkIoMixinPlugin) reference vanilla classes only, so a
- * build without Sodium can carry it. The counters are the chunk switches' counters (ChunkOpt reports them too).
+ * Its own package and mixin config (mcopt-metal-chunkio.mixins.json, ChunkIoMixinPlugin) reference vanilla storage classes
+ * only and work with or without Sodium. The counters are the chunk switches' counters (ChunkOpt reports them too).
  */
 public final class ChunkIo {
 	private ChunkIo() { }

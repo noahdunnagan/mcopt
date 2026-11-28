@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the mod and package it, locally (nothing is uploaded anywhere):
 # - dist/mcopt-VERSION.jar, the single-jar install (tools/bundle.py): the Metal mod, natives inside, with the fps counter
-#   nested through Fabric's jar-in-jar. Put it in the mods folder; this build runs without Sodium.
+#   nested through Fabric's jar-in-jar. Put it in the mods folder; Sodium is optional.
 # - dist/mcopt-VERSION.zip: mcopt-VERSION/{mcopt-VERSION.jar, README.txt, LICENSE, NOTICE}, the same jar byte for
 #   byte (README.txt is RELEASE-README.txt with the version filled in).
 # Usage: tools/release

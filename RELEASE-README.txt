@@ -1,6 +1,6 @@
 mcopt @VERSION@
 
-A Minecraft performance mod for Apple Silicon Macs. No Sodium needed. VERY MUCH ALPHA: expect bugs, and back up your
+A Minecraft performance mod for Apple Silicon Macs. Sodium is optional. VERY MUCH ALPHA: expect bugs, and back up your
 worlds.
 
 You need
@@ -18,9 +18,18 @@ Install
    In Prism: Edit the instance > Mods > Add file.
 3. Start Minecraft with the Fabric profile.
 
-No Sodium needed: mcopt won't start alongside it (Fabric says so), so take Sodium out of the mods folder.
-Fabric API isn't required; keep it if your other mods need it.
-Mods that require Sodium (for example Better Block Entities or Iris) can't be used with this build.
+Sodium is optional and does not by itself disable mcopt's Metal renderer. For shader packs, install Iris with its required
+matching Sodium version, or Vitrail with matching Sodium and Fabric API. mcopt selects OpenGL when Iris is present and
+prefers Vulkan when Vitrail is present. If both shader mods are installed, Iris is chosen by default; set
+mcopt.compat.backend=vulkan in
+config/mcopt.properties to choose Vitrail. For another OpenGL-only mod, set mcopt.compat.backend=opengl (the older
+mcopt.compat.opengl=true setting also works). Iris and Distant Horizons configured for OpenGL select that backend
+automatically. Without a shader mod or compatibility setting, mcopt uses its Metal renderer by default. mcopt itself does
+not require Fabric API; Vitrail and some other mods do.
+mcopt disables its Metal renderer for shader mods but keeps backend-independent optimizations. Iris uses OpenGL; Vitrail
+uses Vulkan. Shader packs do not currently run on mcopt's native Metal renderer.
+Put the shader pack .zip in the instance's shaderpacks folder, then select it in Iris's Shader Packs page or Vitrail's
+page in Video Settings. Restart Minecraft after changing mcopt.compat.backend.
 Distant Horizons runs on the Metal renderer next to mcopt's own terrain. With DH set to its OpenGL renderer, mcopt
 switches its renderer off for it.
 

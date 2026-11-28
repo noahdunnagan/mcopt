@@ -26,7 +26,10 @@ import java.util.TreeMap;
  * return at once.
  */
 public final class Profile {
+	public enum CompatibilityBackend { NONE, OPENGL, VULKAN }
+
 	private static boolean applied;
+	private static volatile CompatibilityBackend compatibilityBackend = CompatibilityBackend.NONE;
 	/** Alpha keys left out on the small tier: the 4096-entry clone cache costs memory an 8 GB / small-GPU Mac lacks. */
 	static final java.util.List<String> SMALL_OUT = java.util.List.of("mcopt.chunk.clones", "mcopt.chunk.clonesCleanup");
 	static final String DEFAULT = "indie";
@@ -38,30 +41,60 @@ public final class Profile {
 		if (applied) return;
 		applied = true;
 		applyFlags();
-		distantHorizonsOnOpenGl();
+		selectCompatibilityBackend();
 	}
 
-	/**
-	 * Distant Horizons draws through the Metal backend with its default Blaze3D renderer (DhRenderApiMixin), next to our own
-	 * terrain: it draws its LODs in LevelRenderer.prepareTranslucents and its fades in executeOutline / executeOit, none of
-	 * which our renderer replaces. Its OpenGL renderer can't: DH picks that one when its config says renderingEngine =
-	 * "OPEN_GL" (or when Iris is loaded, which needs Sodium and so never loads with this build), and on the Metal backend it
-	 * then stops at startup ("API doesn't match"). Then mcopt.metal defaults to false (OpenGL, exactly as -Dmcopt.metal=false;
-	 * no own renderer). An explicit mcopt.metal wins. Without DH nothing here runs.
-	 */
-	private static void distantHorizonsOnOpenGl() {
-		if (System.getProperty("mcopt.metal") != null) return;
-		String why;
+	/** Iris needs OpenGL; Vitrail needs Vulkan. Both must keep mcopt's Metal backend out of the selection. */
+	private static void selectCompatibilityBackend() {
+		String configured = System.getProperty("mcopt.compat.backend", "").trim().toLowerCase(java.util.Locale.ROOT);
+		CompatibilityBackend selected = switch (configured) {
+			case "opengl" -> CompatibilityBackend.OPENGL;
+			case "vulkan" -> CompatibilityBackend.VULKAN;
+			default -> CompatibilityBackend.NONE;
+		};
+		String why = selected == CompatibilityBackend.NONE ? null : "mcopt.compat.backend=" + configured;
+		if (!configured.isEmpty() && selected == CompatibilityBackend.NONE && !configured.equals("auto")) {
+			System.out.println("[mcopt] mcopt: unknown mcopt.compat.backend='" + configured + "' (use auto, opengl, or vulkan)");
+		}
+		if (selected == CompatibilityBackend.NONE && Boolean.parseBoolean(System.getProperty("mcopt.compat.opengl", "false"))) {
+			selected = CompatibilityBackend.OPENGL;
+			why = "mcopt.compat.opengl=true";
+		}
 		try {
-			net.fabricmc.loader.api.FabricLoader loader = net.fabricmc.loader.api.FabricLoader.getInstance();
-			if (!loader.isModLoaded("distanthorizons")) return;
-			why = loader.isModLoaded("iris") ? "with Iris" : dhOpenGlEngine() ? "set to its OpenGL renderer" : null;
+			if (selected == CompatibilityBackend.NONE) {
+				net.fabricmc.loader.api.FabricLoader loader = net.fabricmc.loader.api.FabricLoader.getInstance();
+				if (loader.isModLoaded("iris")) {
+					selected = CompatibilityBackend.OPENGL;
+					why = "Iris requires OpenGL";
+				} else if (loader.isModLoaded("distanthorizons") && dhOpenGlEngine()) {
+					selected = CompatibilityBackend.OPENGL;
+					why = "Distant Horizons is set to its OpenGL renderer";
+				} else if (loader.isModLoaded("vitrail")) {
+					selected = CompatibilityBackend.VULKAN;
+					why = "Vitrail requires Vulkan";
+				}
+			}
 		} catch (Throwable t) {
+			if (selected == CompatibilityBackend.NONE) return;
+		}
+		if (selected == CompatibilityBackend.NONE) return;
+		if (Boolean.parseBoolean(System.getProperty("mcopt.metal"))) {
+			System.out.println("[mcopt] mcopt: " + why + "; mcopt.metal=true forces Metal and overrides the compatibility backend");
 			return;
 		}
-		if (why == null) return;
-		System.setProperty("mcopt.metal", "false");
-		System.out.println("[mcopt] mcopt: Distant Horizons " + why + " needs OpenGL, using OpenGL; mcopt's other optimizations stay on (-Dmcopt.metal=true overrides)");
+		compatibilityBackend = selected;
+		if (System.getProperty("mcopt.metal") == null) System.setProperty("mcopt.metal", "false");
+		System.out.println("[mcopt] mcopt: " + why + "; preferring " + selected + ". Metal-only rendering features stay off");
+	}
+
+	/** The graphics API required by a detected shader mod or explicit compatibility setting. */
+	public static CompatibilityBackend compatibilityBackend() {
+		return compatibilityBackend;
+	}
+
+	/** Whether mcopt's native Metal-specific render features may be enabled for this launch. */
+	public static boolean metalRendererEnabled() {
+		return Boolean.parseBoolean(System.getProperty("mcopt.metal", "true"));
 	}
 
 	/** config/DistantHorizons.toml says renderingEngine = "OPEN_GL" (its default is AUTO: Blaze3D on 26.x). */
@@ -169,12 +202,15 @@ public final class Profile {
 		String text = """
 			# mcopt settings. Written on first launch; edit freely.
 			#
-			# The indie profile: mcopt's own terrain renderer on Apple Metal (no Sodium), plus measured startup and
-			# thread-priority options. To turn all of it off (vanilla's renderer), change the next line to:  profile=none
+			# The indie profile: mcopt's own terrain renderer on Apple Metal (it steps aside if Sodium is loaded),
+			# plus measured startup and thread-priority options. To turn all of it off (vanilla's renderer),
+			# change the next line to:  profile=none
 			profile=%s
 			#
 			# Single switches win over the profile, e.g. our renderer off but the rest on:
 			#mcopt.own=false
+			# OpenGL- or Vulkan-only mods: set the required game backend here; Iris and Vitrail are detected automatically.
+			#mcopt.compat.backend=opengl
 			# Far terrain (EXPERIMENTAL, off by default; for Macs with 10 or more GPU cores): remove the # below.
 			#mcopt.lod=true
 			""".formatted(name);
