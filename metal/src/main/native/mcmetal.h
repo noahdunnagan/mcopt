@@ -6,17 +6,29 @@
 // The drawable's copy/present pass, encoded in its own Metal 4 command buffer (the frame's own command buffer still
 // uses the classic encoder in this stage of the port). The frame's command buffer signals the shared event and the MTL4
 // queue waits on it, so the copy reads the finished frame; signalDrawable then hands the drawable over and present shows it.
+// The copy's command buffer is held until its own commit feedback runs: releasing it right after the commit let the GPU
+// read recycled memory (garbage command streams: magenta/green quads). The allocator may be reset right after
+// endCommandBuffer (MTL4CommandAllocator's contract); the argument tables and commit options rotate, 4 deep, because a
+// commit consumes its options' feedback handlers and a table is only safely rewritten once its draws were snapshotted.
+#define PRESENT_TABLES 4
 typedef struct {
 	id<MTL4CommandQueue> queue;
 	id<MTL4CommandAllocator> alloc;
-	id<MTL4ArgumentTable> table;
+	id<MTL4ArgumentTable> table[PRESENT_TABLES];
+	MTL4CommitOptions *options[PRESENT_TABLES];
 	MTL4RenderPassDescriptor *pass;  // kept: the drawable's texture changes per frame, everything else doesn't
-	MTL4CommitOptions *options;  // one, reused: the feedback handler is added per commit (a commit consumes them)
 	id<MTLSharedEvent> event;
+	// The next frame's command buffer waits on this value: it is signalled by the MTL4 queue once a copy finished, so the
+	// game cannot rewrite the frame texture (or reuse the drawable) under a copy still reading them. Without it the classic
+	// queue's next frame runs concurrently with the copy on the other queue: garbage regions in the presented image.
+	id<MTLSharedEvent> copyDone;
+	uint64_t copyValue;
 	id<MTLResidencySet> residency;
 	id<MTLTexture> residentSrc;  // the last copy source added to the residency set
+	id<MTLTexture> residentDst;  // the last drawable texture added to it (the copy writes it; Metal 4 residency is explicit)
 	uint64_t value;
 	int enabled;
+	int next;
 } Present4;
 
 // The frame's completion as Java sees it (the long handle mc_enc_commit returns): the frame's own command buffer and, when

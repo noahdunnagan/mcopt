@@ -18,6 +18,7 @@
 static int metal4Off;  // -Dmcopt.metal4=false (Java calls mc_metal4_off before mc_create) or MCOPT_METAL4=0
 void mc_metal4_off(void) { metal4Off = 1; }
 
+
 #define FAN_PRIMITIVE 5
 #define FAN_MAX_VERTICES 65536  // vanilla fans are 10-18 vertices (sky, sunrise, debug shapes)
 
@@ -91,16 +92,20 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 			ad.initializeBindings = YES;
 			p->queue = [device newMTL4CommandQueue];
 			p->alloc = [device newCommandAllocator];
-			p->table = [device newArgumentTableWithDescriptor:ad error:&e];
+			for (int i = 0; i < PRESENT_TABLES; i++) {
+				p->table[i] = [device newArgumentTableWithDescriptor:ad error:&e];
+				p->options[i] = [MTL4CommitOptions new];
+			}
 			p->event = [device newSharedEvent];
-			p->options = [MTL4CommitOptions new];
+			p->copyDone = [device newSharedEvent];
 			p->pass = [MTL4RenderPassDescriptor new];
 			p->pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
 			p->pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 			MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor new] autorelease];
 			rd.initialCapacity = 4;
 			p->residency = [device newResidencySetWithDescriptor:rd error:&e];
-			p->enabled = p->queue && p->alloc && p->table && p->event && p->pass && p->residency;
+			p->enabled = p->queue && p->alloc && p->event && p->copyDone && p->pass && p->residency;
+			for (int i = 0; i < PRESENT_TABLES; i++) p->enabled = p->enabled && p->table[i] && p->options[i];
 			if (p->enabled) [p->queue addResidencySet:p->residency];
 		}
 		printf("[mcopt] present: %s\n", ctx->present4.enabled ? "Metal 4 command queue" : "classic (in-frame) path");
@@ -505,6 +510,10 @@ static id<MTLCommandBuffer> cmd(Enc *enc) {
 		@autoreleasepool {
 			enc->cmd = [[enc->ctx->queue commandBuffer] retain];
 			encCounters[0]++;
+			Present4 *p4 = &enc->ctx->present4;
+			// The previous copy reads the frame texture this one is about to write: wait for it, unless it already finished.
+			if (p4->enabled && p4->copyValue && p4->copyDone.signaledValue < p4->copyValue)
+				[enc->cmd encodeWaitForEvent:p4->copyDone value:p4->copyValue];
 		}
 	}
 	return enc->cmd;
@@ -1008,31 +1017,39 @@ static void present4Submit(Enc *enc, MCFrameDone *done) {
 			[p->residency commit];
 			p->residentSrc = src;
 		}
-		[p->table setTexture:src.gpuResourceID atIndex:0];
-		[p->table setSamplerState:enc->ctx->presentSampler.gpuResourceID atIndex:0];
+		if (p->residentDst != d.texture) {  // the drawable the copy renders into
+			[p->residency addAllocation:(id<MTLAllocation>) d.texture];
+			[p->residency commit];
+			p->residentDst = d.texture;
+		}
+		int k = p->next++ & (PRESENT_TABLES - 1);  // four deep: no waiting, and a table is rewritten only after 4 presents
+		[p->table[k] setTexture:src.gpuResourceID atIndex:0];
+		[p->table[k] setSamplerState:enc->ctx->presentSampler.gpuResourceID atIndex:0];
 		p->pass.colorAttachments[0].texture = d.texture;
 		p->pass.renderTargetWidth = d.texture.width;
 		p->pass.renderTargetHeight = d.texture.height;
-		[p->alloc reset];
+		[p->alloc reset];  // MTL4CommandAllocator's contract: reusable once the command buffer ended
 		id<MTL4CommandBuffer> cb = [enc->ctx->device newCommandBuffer];
 		[cb beginCommandBufferWithAllocator:p->alloc];
 		[cb useResidencySet:p->residency];
 		[p->queue waitForEvent:p->event value:p->value];
 		id<MTL4RenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:p->pass];
 		[r setRenderPipelineState:enc->ctx->present];
-		[r setArgumentTable:p->table atStages:MTLRenderStageFragment];
+		[r setArgumentTable:p->table[k] atStages:MTLRenderStageFragment];
 		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[r endEncoding];
 		[cb endCommandBuffer];
 		double encodedAt = enc->presentEncodedAt;
-		[p->options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+		[p->options[k] addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
 			gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1;
 			dispatch_group_leave(done->group);
+			[cb release];  // the block's copy kept it alive; the GPU is done with it now
 		}];
-		[p->queue commit:&cb count:1 options:p->options];
+		[p->queue commit:&cb count:1 options:p->options[k]];
+		p->copyValue++;
+		[p->queue signalEvent:p->copyDone value:p->copyValue];  // the next frame's command buffer waits on this
 		[p->queue signalDrawable:d];
-		[d present];
-		[cb release];
+		[d present];  // (the command buffer stays owned by its feedback block until the GPU finishes)
 	}
 	paceWatch(d);
 	[d release];
