@@ -27,6 +27,9 @@ final class Native {
 
 	private static final MethodHandle CREATE = fn("mc_create", false, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle MAX_BUFFER_LENGTH = fn("mc_max_buffer_length", true, JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle METAL4 = fn("mc_metal4", true, JAVA_INT, JAVA_LONG);
+	private static final MethodHandle METAL4_OFF = fn("mc_metal4_off", false, null);
+	private static final MethodHandle METAL4_ON = fn("mc_metal4_on", false, null);
 	private static final MethodHandle RELEASE = fn("mc_release", false, null, JAVA_LONG);
 	private static final MethodHandle BUFFER_NEW = fn("mc_buffer_new", false, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle BUFFER_PRIVATE = fn("mc_buffer_private", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -147,6 +150,12 @@ final class Native {
 
 	static long create(long name, int nameCap, long err, int errCap) { try { long c = (long) CREATE.invokeExact(name, nameCap, err, errCap); if (FrameCapture.ON) FrameCapture.Own.ctx = c; return c; } catch (Throwable t) { throw rethrow(t); } }
 	static long maxBufferLength(long ctx) { try { return (long) MAX_BUFFER_LENGTH.invokeExact(ctx); } catch (Throwable t) { throw rethrow(t); } }
+	/** 1 when the backend presents through the Metal 4 queue (the F3 driver label follows it). */
+	static boolean metal4(long ctx) { try { return (int) METAL4.invokeExact(ctx) != 0; } catch (Throwable t) { throw rethrow(t); } }
+	/** -Dmcopt.metal4=false: the classic in-frame present, for A/B against the Metal 4 path (call before create). */
+	static void metal4Off() { try { METAL4_OFF.invokeExact(); } catch (Throwable t) { throw rethrow(t); } }
+	/** -Dmcopt.metal4=true: opt into the Metal 4 present path (call before create; the classic in-frame path is the default). */
+	static void metal4On() { try { METAL4_ON.invokeExact(); } catch (Throwable t) { throw rethrow(t); } }
 	static void release(long obj) { try { RELEASE.invokeExact(obj); } catch (Throwable t) { throw rethrow(t); } }
 	static long bufferNew(long ctx, long size) { try { return (long) BUFFER_NEW.invokeExact(ctx, size); } catch (Throwable t) { throw rethrow(t); } }
 	static long bufferPrivate(long ctx, long src, long size) { try { return (long) BUFFER_PRIVATE.invokeExact(ctx, src, size); } catch (Throwable t) { throw rethrow(t); } }

@@ -15,6 +15,13 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+// The Metal 4 present path is opt-in: -Dmcopt.metal4=true (Java calls mc_metal4_on before mc_create) or MCOPT_METAL4=1.
+// Its presentation and cross-queue ordering are not trustworthy enough to be the default yet; the classic in-frame path is.
+static int metal4On, metal4Off;
+void mc_metal4_on(void) { metal4On = 1; }
+void mc_metal4_off(void) { metal4Off = 1; }
+
+
 #define FAN_PRIMITIVE 5
 #define FAN_MAX_VERTICES 65536  // vanilla fans are 10-18 vertices (sky, sunrise, debug shapes)
 
@@ -75,12 +82,54 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 			fan[k * 3 + 1] = k + 1;
 			fan[k * 3 + 2] = k + 2;
 		}
+		// Metal 4 (macOS 26+): the drawable's copy/present pass gets its own MTL4 command buffer and argument table; the
+		// frame's command buffer signals a shared event that the MTL4 queue waits on, and signalDrawable/present hand the
+		// drawable over. MCOPT_METAL4=0 keeps the classic in-frame encode for A/B.
+		const char *m4env = getenv("MCOPT_METAL4");
+		int m4 = metal4On || (m4env && strcmp(m4env, "1") == 0);
+		if ([device supportsFamily:MTLGPUFamilyMetal4] && m4 && !metal4Off && !(m4env && strcmp(m4env, "0") == 0)) {
+			Present4 *p = &ctx->present4;
+			MTL4ArgumentTableDescriptor *ad = [[MTL4ArgumentTableDescriptor new] autorelease];
+			ad.maxBufferBindCount = 1;
+			ad.maxTextureBindCount = 1;
+			ad.maxSamplerStateBindCount = 1;
+			ad.initializeBindings = YES;
+			p->queue = [device newMTL4CommandQueue];
+			p->alloc = [device newCommandAllocator];
+			for (int i = 0; i < PRESENT_TABLES; i++) {
+				p->table[i] = [device newArgumentTableWithDescriptor:ad error:&e];
+				p->options[i] = [MTL4CommitOptions new];
+			}
+			p->event = [device newSharedEvent];
+			p->copyDone = [device newSharedEvent];
+			p->pass = [MTL4RenderPassDescriptor new];
+			p->pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			p->pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor new] autorelease];
+			rd.initialCapacity = 4;
+			p->residency = [device newResidencySetWithDescriptor:rd error:&e];
+			p->enabled = p->queue && p->alloc && p->event && p->copyDone && p->pass && p->residency;
+			for (int i = 0; i < PRESENT_TABLES; i++) p->enabled = p->enabled && p->table[i] && p->options[i];
+			if (p->enabled) [p->queue addResidencySet:p->residency];
+		}
+		printf("[mcopt] present: %s\n", ctx->present4.enabled ? "Metal 4 command queue" : "classic (in-frame) path");
 		strlcpy(name, device.name.UTF8String, nameCap);
 		return ctx;
 	}
 }
 
+// The handle mc_enc_commit returns: Java waits on it and releases it (mc_release) once retired. The group is what makes the
+// frame complete only after the Metal 4 copy/present command buffer that reads the frame texture and the drawable.
+@implementation MCFrameDone
+- (void) dealloc {
+	if (group) dispatch_release(group);
+	[super dealloc];
+}
+@end
+
 uint64_t mc_max_buffer_length(Ctx *ctx) { return ctx->device.maxBufferLength; }
+// 1 when the backend submits its presentation through the Metal 4 queue (the F3 driver label follows this).
+int mc_metal4(Ctx *ctx) { return ctx->present4.enabled; }
 static int poolRelease(id obj);
 void mc_release(id obj) {
 	if (!poolRelease(obj)) [obj release];
@@ -465,6 +514,15 @@ static id<MTLCommandBuffer> cmd(Enc *enc) {
 		@autoreleasepool {
 			enc->cmd = [[enc->ctx->queue commandBuffer] retain];
 			encCounters[0]++;
+			Present4 *p4 = &enc->ctx->present4;
+			// The previous copy reads the frame texture this one is about to write: wait for it, unless it already finished.
+			// The GPU-side wait is kept, but a classic command buffer waiting on an event signalled by an MTL4 queue is not
+			// something to rely on (that interop is what the remaining garbage frames pointed at), so the render thread also
+			// waits for the value here. 250 ms, so a lost feedback can never wedge the frame loop.
+			if (p4->enabled && p4->copyValue) {
+				[p4->copyDone waitUntilSignaledValue:p4->copyValue timeoutMS:250];
+				if (p4->copyDone.signaledValue < p4->copyValue) { /* keep going: never wedge the frame loop */ }
+			}
 		}
 	}
 	return enc->cmd;
@@ -943,10 +1001,78 @@ void mc_pre_fill(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, uint64_t lengt
 }
 
 static void pqSubmit(void);
+static void paceWatch(id<CAMetalDrawable> drawable);
+static _Atomic double gpuLatency;  // encode-to-GPU-done of presented frames (the pacer's lead); sampled on both present paths
 
-// Commits everything recorded so far (the pre command buffer first). Returns the retained main command buffer so Java can
-// wait on it (frame pacing, fences); it completes after the pre one.
-id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
+// Metal 4: encodes the drawable copy/present pass into its own command buffer, after the frame's own commit, and presents.
+// The frame's command buffer encoded a signal of present4.event; the MTL4 queue waits on it, so the copy samples the frame
+// only after it is finished. The copy source is a frame texture the backend owns; the residency set keeps it resident (a
+// new one, after a resize or reload, is added on first use).
+static void present4Submit(Enc *enc, MCFrameDone *done) {
+	Present4 *p = &enc->ctx->present4;
+	id<CAMetalDrawable> d = enc->presentDrawable;
+	id<MTLTexture> src = enc->presentSrc;
+	enc->presentDrawable = nil;
+	enc->presentSrc = nil;  // (released below, after the copy was encoded)
+	enc->presentPending = 0;
+	if (!d) {
+		dispatch_group_leave(done->group);  // entered by mc_enc_commit for this copy buffer
+		[(id) src release];
+		return;
+	}
+	@autoreleasepool {
+		if (src && p->residentSrc != src) {
+			[p->residency addAllocation:src];
+			[p->residency commit];
+			p->residentSrc = src;
+		}
+		if (p->residentDst != d.texture) {  // the drawable the copy renders into
+			[p->residency addAllocation:(id<MTLAllocation>) d.texture];
+			[p->residency commit];
+			p->residentDst = d.texture;
+		}
+		int k = p->next++ & (PRESENT_TABLES - 1);  // four deep: no waiting, and a table is rewritten only after 4 presents
+		[p->table[k] setTexture:src.gpuResourceID atIndex:0];
+		[p->table[k] setSamplerState:enc->ctx->presentSampler.gpuResourceID atIndex:0];
+		p->pass.colorAttachments[0].texture = d.texture;
+		p->pass.renderTargetWidth = d.texture.width;
+		p->pass.renderTargetHeight = d.texture.height;
+		[p->alloc reset];  // MTL4CommandAllocator's contract: reusable once the command buffer ended
+		id<MTL4CommandBuffer> cb = [enc->ctx->device newCommandBuffer];
+		[cb beginCommandBufferWithAllocator:p->alloc];
+		[cb useResidencySet:p->residency];
+		[p->queue waitForEvent:p->event value:p->value];
+		id<MTL4RenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:p->pass];
+		[r setRenderPipelineState:enc->ctx->present];
+		[r setArgumentTable:p->table[k] atStages:MTLRenderStageFragment];
+		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[r endEncoding];
+		[cb endCommandBuffer];
+		double encodedAt = enc->presentEncodedAt;
+		[p->options[k] addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+			gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1;
+			dispatch_group_leave(done->group);
+			// Present only once the GPU wrote the drawable: with the classic presentDrawable the presentation is scheduled
+			// for the command buffer's completion, but MTLDrawable's present is not. Presenting right after the commit let
+			// the compositor show a half-written drawable (garbage regions). Then drop the retains this copy held.
+			[d present];
+			[(id) src release];
+			[d release];
+			[cb release];
+		}];
+		[p->queue commit:&cb count:1 options:p->options[k]];
+		p->copyValue++;
+		[p->queue signalEvent:p->copyDone value:p->copyValue];  // the next frame's command buffer waits on this
+		[p->queue signalDrawable:d];
+	}
+	paceWatch(d);
+}
+
+// Commits everything recorded so far (the pre command buffer first). Returns the frame's completion handle (FrameDone) so
+// Java can wait on it (frame pacing, fences, drawable release): it is done when the frame's command buffer AND, on the Metal
+// 4 present path, the copy/present command buffer after it have both finished. Without that, the game reuses the frame
+// texture and the drawable while the copy still reads them (the vsync-off corruption).
+void *mc_enc_commit(Enc *enc) {
 	double t = 0;
 	long n = 0;
 	uint64_t big = 0, preBytes = 0, mainBytes = 0;
@@ -967,9 +1093,24 @@ id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
 	}
 	endBlit(enc);
 	endRender(enc);
+	MCFrameDone *done = [[MCFrameDone alloc] init];
+	done->group = dispatch_group_create();
+	int copy = enc->presentPending && enc->ctx->present4.enabled;
+	dispatch_group_enter(done->group);
+	if (copy) dispatch_group_enter(done->group);
 	id<MTLCommandBuffer> c = cmd(enc);
 	if (diagOn) [c addCompletedHandler:^(id<MTLCommandBuffer> cb) { diagReport("main", n, t, big, mainBytes, cb); }];
+	[c addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+		done->start = cb.GPUStartTime;
+		done->end = cb.GPUEndTime;
+		dispatch_group_leave(done->group);
+	}];
+	if (copy) {  // Metal 4: the copy/present pass runs on its own command buffer, after this one
+		enc->ctx->present4.value++;
+		[c encodeSignalEvent:enc->ctx->present4.event value:enc->ctx->present4.value];
+	}
 	[c commit];
+	if (copy) present4Submit(enc, done);
 	if (gcOn) {  // -Dmcopt.metal.gpuCount: the next frame's encoders get a new record and frame index
 		gcFrame++;
 		[gcCurrent release];
@@ -988,16 +1129,16 @@ id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
 		});
 	}
 	pqSubmit();  // -Dmcopt.metal.presentQueue: the present this frame encoded (nothing without the flag)
-	return c;
+	return done;
 }
 
-void mc_cmd_wait(id<MTLCommandBuffer> c) { [c waitUntilCompleted]; }
-int mc_cmd_done(id<MTLCommandBuffer> c) { return c.status >= MTLCommandBufferStatusCompleted; }
+void mc_cmd_wait(void *h) { MCFrameDone *d = h; dispatch_group_wait(d->group, DISPATCH_TIME_FOREVER); }
+int mc_cmd_done(void *h) { MCFrameDone *d = h; return dispatch_group_wait(d->group, DISPATCH_TIME_NOW) == 0; }
 // Nothing recorded since the last commit: no command buffer open (-Dmcopt.cpu.fence).
 int mc_enc_empty(Enc *enc) { return enc->cmd == nil && enc->pre == nil; }
-double mc_cmd_gpu_us(id<MTLCommandBuffer> c) { return (c.GPUEndTime - c.GPUStartTime) * 1e6; }
-double mc_cmd_gpu_end(id<MTLCommandBuffer> c) { return c.GPUEndTime; }
-double mc_cmd_gpu_start(id<MTLCommandBuffer> c) { return c.GPUStartTime; }
+double mc_cmd_gpu_us(void *h) { MCFrameDone *d = h; return (d->end - d->start) * 1e6; }  // (the frame's, not the copy's)
+double mc_cmd_gpu_end(void *h) { MCFrameDone *d = h; return d->end; }
+double mc_cmd_gpu_start(void *h) { MCFrameDone *d = h; return d->start; }
 double mc_host_seconds(void) { return CACurrentMediaTime(); }
 // Opt-in cadence probe. Fixed storage; callbacks never enter Java. Callback time is NOT scanout time.
 #define CADENCE_CAPACITY 1048576
@@ -1699,7 +1840,7 @@ void mc_layer_configure(Ctx *ctx, CAMetalLayer *layer, int width, int height, in
 // full and are dropped before the copy, as the compositor would have dropped them. The refresh grid comes from a display
 // link on the main display (presented handlers report no presentedTime on some displays, the rig's among them). The lead
 // is the measured encode-to-GPU-done time of presented frames plus the caller's margin for the compositor's latch.
-static _Atomic double nextRefresh, refreshPeriod, gpuLatency;
+static _Atomic double nextRefresh, refreshPeriod;
 static double pacedFor, lastPace, frameInterval;
 
 #pragma clang diagnostic push
@@ -1794,6 +1935,19 @@ id<CAMetalDrawable> mc_layer_next(CAMetalLayer *layer) {
 
 // Draws src into the drawable (flipped back to top-down) and schedules the present on the current command buffer.
 void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
+	Present4 *p4 = &enc->ctx->present4;
+	if (p4->enabled) {  // Metal 4: stash the drawable; mc_enc_commit encodes and submits the copy pass right after the frame
+		endBlit(enc);
+		endRender(enc);
+		if (enc->presentDrawable) [enc->presentDrawable release];  // (a present that was never committed)
+		if (enc->presentSrc) [(id) enc->presentSrc release];
+		enc->presentDrawable = [drawable retain];
+		enc->presentSrc = [(id) src retain];  // used at commit time, after this call returns: hold it until the copy is submitted
+		enc->presentEncodedAt = CACurrentMediaTime();
+		enc->presentPending = 1;
+		paceWatch(drawable);
+		return;
+	}
 	endBlit(enc);
 	endRender(enc);
 	@autoreleasepool {

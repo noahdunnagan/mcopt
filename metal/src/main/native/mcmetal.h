@@ -1,9 +1,51 @@
 // Shared between mcmetal.m (the backend), mcterrain.m (terrain culling) and mcprobe.m (the debug visibility probe).
 #import <Metal/Metal.h>
 
+@protocol CAMetalDrawable;
+
+// The drawable's copy/present pass, encoded in its own Metal 4 command buffer (the frame's own command buffer still
+// uses the classic encoder in this stage of the port). The frame's command buffer signals the shared event and the MTL4
+// queue waits on it, so the copy reads the finished frame; signalDrawable then hands the drawable over and present shows it.
+// The copy's command buffer is held until its own commit feedback runs: releasing it right after the commit let the GPU
+// read recycled memory (garbage command streams: magenta/green quads). The allocator may be reset right after
+// endCommandBuffer (MTL4CommandAllocator's contract); the argument tables and commit options rotate, 4 deep, because a
+// commit consumes its options' feedback handlers and a table is only safely rewritten once its draws were snapshotted.
+#define PRESENT_TABLES 4
+typedef struct {
+	id<MTL4CommandQueue> queue;
+	id<MTL4CommandAllocator> alloc;
+	id<MTL4ArgumentTable> table[PRESENT_TABLES];
+	MTL4CommitOptions *options[PRESENT_TABLES];
+	MTL4RenderPassDescriptor *pass;  // kept: the drawable's texture changes per frame, everything else doesn't
+	id<MTLSharedEvent> event;
+	// The next frame's command buffer waits on this value: it is signalled by the MTL4 queue once a copy finished, so the
+	// game cannot rewrite the frame texture (or reuse the drawable) under a copy still reading them. Without it the classic
+	// queue's next frame runs concurrently with the copy on the other queue: garbage regions in the presented image.
+	id<MTLSharedEvent> copyDone;
+	uint64_t copyValue;
+	id<MTLResidencySet> residency;
+	id<MTLTexture> residentSrc;  // the last copy source added to the residency set
+	id<MTLTexture> residentDst;  // the last drawable texture added to it (the copy writes it; Metal 4 residency is explicit)
+	uint64_t value;
+	int enabled;
+	int next;
+} Present4;
+
+// The frame's completion as Java sees it (the long handle mc_enc_commit returns): the frame's own command buffer and, when
+// the Metal 4 present path encoded one, the copy/present command buffer after it. Waiting on the handle waits on both, so
+// the game reuses the frame texture and the drawable only after the copy has read them (the bug vsync-off exposed).
+// An object (not a struct: Java owns the handle and calls mc_release on it in MetalEncoder.retire).
+@interface MCFrameDone : NSObject {
+@public
+	dispatch_group_t group;
+	double start, end;
+}
+@end
+
 typedef struct {
 	id<MTLDevice> device;
 	id<MTLCommandQueue> queue;
+	Present4 present4;
 	id<MTLLibrary> builtins;
 	id<MTLRenderPipelineState> present;  // flips the frame into the drawable (same row order as GL/Vulkan)
 	id<MTLSamplerState> presentSampler;
@@ -62,6 +104,12 @@ typedef struct {
 	// whether anything in it wrote depth since (a pipeline whose depth state writes, an in-place depth clear)
 	int tlDepthCleared, tlDepthWritten;
 	float tlDepthClearValue;
+	// Metal 4: mc_present stashes the drawable and its source here; mc_enc_commit encodes and submits the copy pass after
+	// committing the frame's command buffer (which signals the event the copy waits on).
+	id<CAMetalDrawable> presentDrawable;
+	id<MTLTexture> presentSrc;
+	double presentEncodedAt;
+	int presentPending;
 } Enc;
 
 id<MTLCommandBuffer> mc_pre(Enc *enc);
