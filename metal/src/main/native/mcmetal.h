@@ -19,6 +19,17 @@ typedef struct {
 	int enabled;
 } Present4;
 
+// The frame's completion as Java sees it (the long handle mc_enc_commit returns): the frame's own command buffer and, when
+// the Metal 4 present path encoded one, the copy/present command buffer after it. Waiting on the handle waits on both, so
+// the game reuses the frame texture and the drawable only after the copy has read them (the bug vsync-off exposed).
+// An object (not a struct: Java owns the handle and calls mc_release on it in MetalEncoder.retire).
+@interface MCFrameDone : NSObject {
+@public
+	dispatch_group_t group;
+	double start, end;
+}
+@end
+
 typedef struct {
 	id<MTLDevice> device;
 	id<MTLCommandQueue> queue;

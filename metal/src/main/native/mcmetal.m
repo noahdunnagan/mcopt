@@ -106,6 +106,15 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 	}
 }
 
+// The handle mc_enc_commit returns: Java waits on it and releases it (mc_release) once retired. The group is what makes the
+// frame complete only after the Metal 4 copy/present command buffer that reads the frame texture and the drawable.
+@implementation MCFrameDone
+- (void) dealloc {
+	if (group) dispatch_release(group);
+	[super dealloc];
+}
+@end
+
 uint64_t mc_max_buffer_length(Ctx *ctx) { return ctx->device.maxBufferLength; }
 // 1 when the backend submits its presentation through the Metal 4 queue (the F3 driver label follows this).
 int mc_metal4(Ctx *ctx) { return ctx->present4.enabled; }
@@ -978,14 +987,17 @@ static _Atomic double gpuLatency;  // encode-to-GPU-done of presented frames (th
 // The frame's command buffer encoded a signal of present4.event; the MTL4 queue waits on it, so the copy samples the frame
 // only after it is finished. The copy source is a frame texture the backend owns; the residency set keeps it resident (a
 // new one, after a resize or reload, is added on first use).
-static void present4Submit(Enc *enc) {
+static void present4Submit(Enc *enc, MCFrameDone *done) {
 	Present4 *p = &enc->ctx->present4;
 	id<CAMetalDrawable> d = enc->presentDrawable;
 	id<MTLTexture> src = enc->presentSrc;
 	enc->presentDrawable = nil;
 	enc->presentSrc = nil;
 	enc->presentPending = 0;
-	if (!d) return;
+	if (!d) {
+		dispatch_group_leave(done->group);  // entered by mc_enc_commit for this copy buffer
+		return;
+	}
 	@autoreleasepool {
 		if (src && p->residentSrc != src) {
 			[p->residency addAllocation:src];
@@ -1011,6 +1023,7 @@ static void present4Submit(Enc *enc) {
 		double encodedAt = enc->presentEncodedAt;
 		[p->options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
 			gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1;
+			dispatch_group_leave(done->group);
 		}];
 		[p->queue commit:&cb count:1 options:p->options];
 		[p->queue signalDrawable:d];
@@ -1021,9 +1034,11 @@ static void present4Submit(Enc *enc) {
 	[d release];
 }
 
-// Commits everything recorded so far (the pre command buffer first). Returns the retained main command buffer so Java can
-// wait on it (frame pacing, fences); it completes after the pre one.
-id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
+// Commits everything recorded so far (the pre command buffer first). Returns the frame's completion handle (FrameDone) so
+// Java can wait on it (frame pacing, fences, drawable release): it is done when the frame's command buffer AND, on the Metal
+// 4 present path, the copy/present command buffer after it have both finished. Without that, the game reuses the frame
+// texture and the drawable while the copy still reads them (the vsync-off corruption).
+void *mc_enc_commit(Enc *enc) {
 	double t = 0;
 	long n = 0;
 	uint64_t big = 0, preBytes = 0, mainBytes = 0;
@@ -1044,14 +1059,24 @@ id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
 	}
 	endBlit(enc);
 	endRender(enc);
+	MCFrameDone *done = [[MCFrameDone alloc] init];
+	done->group = dispatch_group_create();
+	int copy = enc->presentPending && enc->ctx->present4.enabled;
+	dispatch_group_enter(done->group);
+	if (copy) dispatch_group_enter(done->group);
 	id<MTLCommandBuffer> c = cmd(enc);
 	if (diagOn) [c addCompletedHandler:^(id<MTLCommandBuffer> cb) { diagReport("main", n, t, big, mainBytes, cb); }];
-	if (enc->presentPending) {  // Metal 4: the copy/present pass runs on its own command buffer, after this one
+	[c addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+		done->start = cb.GPUStartTime;
+		done->end = cb.GPUEndTime;
+		dispatch_group_leave(done->group);
+	}];
+	if (copy) {  // Metal 4: the copy/present pass runs on its own command buffer, after this one
 		enc->ctx->present4.value++;
 		[c encodeSignalEvent:enc->ctx->present4.event value:enc->ctx->present4.value];
 	}
 	[c commit];
-	if (enc->presentPending) present4Submit(enc);
+	if (copy) present4Submit(enc, done);
 	if (gcOn) {  // -Dmcopt.metal.gpuCount: the next frame's encoders get a new record and frame index
 		gcFrame++;
 		[gcCurrent release];
@@ -1070,16 +1095,16 @@ id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
 		});
 	}
 	pqSubmit();  // -Dmcopt.metal.presentQueue: the present this frame encoded (nothing without the flag)
-	return c;
+	return done;
 }
 
-void mc_cmd_wait(id<MTLCommandBuffer> c) { [c waitUntilCompleted]; }
-int mc_cmd_done(id<MTLCommandBuffer> c) { return c.status >= MTLCommandBufferStatusCompleted; }
+void mc_cmd_wait(void *h) { MCFrameDone *d = h; dispatch_group_wait(d->group, DISPATCH_TIME_FOREVER); }
+int mc_cmd_done(void *h) { MCFrameDone *d = h; return dispatch_group_wait(d->group, DISPATCH_TIME_NOW) == 0; }
 // Nothing recorded since the last commit: no command buffer open (-Dmcopt.cpu.fence).
 int mc_enc_empty(Enc *enc) { return enc->cmd == nil && enc->pre == nil; }
-double mc_cmd_gpu_us(id<MTLCommandBuffer> c) { return (c.GPUEndTime - c.GPUStartTime) * 1e6; }
-double mc_cmd_gpu_end(id<MTLCommandBuffer> c) { return c.GPUEndTime; }
-double mc_cmd_gpu_start(id<MTLCommandBuffer> c) { return c.GPUStartTime; }
+double mc_cmd_gpu_us(void *h) { MCFrameDone *d = h; return (d->end - d->start) * 1e6; }  // (the frame's, not the copy's)
+double mc_cmd_gpu_end(void *h) { MCFrameDone *d = h; return d->end; }
+double mc_cmd_gpu_start(void *h) { MCFrameDone *d = h; return d->start; }
 double mc_host_seconds(void) { return CACurrentMediaTime(); }
 // Opt-in cadence probe. Fixed storage; callbacks never enter Java. Callback time is NOT scanout time.
 #define CADENCE_CAPACITY 1048576
