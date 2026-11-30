@@ -119,3 +119,37 @@ caffeinate -dims tools/bench_lock.sh python3 tools/launch.py --dir bench/mcopt \
   --jvm-arg=-Daluminium.bench.time=noon --jvm-arg=-Daluminium.bench.clean=true \
   --jvm-arg=-Daluminium.bench.seconds=12
 ```
+
+## 6. O caminho vanilla (o caso de muitos draws)
+
+Com `-Dmcopt.profile=none` o jogo usa o renderer vanilla sobre o backend Metal — o cenário de **muitos
+draws**, onde argument tables deveriam render. Mesma cena, instrumentado (`frameLog` + `gpuCount`):
+
+| grandeza (p50/frame) | valor |
+|---|---|
+| fps | 370,2 (p50 2,43 ms; 1% low 192) |
+| CPU do render thread | 1,227 ms |
+| espera de fence (GPU) | **1,213 ms** |
+| draws por frame | **1402** (p95 1529) |
+| passes | 4 (p95 11) |
+| command buffers | 1 |
+
+Comparação direta com o microbench: 1402 draws/frame no jogo × 1440 draws/frame no bench.
+
+| caminho | p50 | média |
+|---|---|---|
+| Metal 3 (1440 draws) | 0,19–0,20 ms | 0,22–0,23 ms |
+| Metal 4 (1440 draws) | 0,21 ms | 0,22 ms |
+
+Ou seja: **no número de draws real do caminho mais pesado (1402), o Metal 4 não reduz o encode** — no
+jogo esse encode já é 0,2 ms de um frame de 2,5 ms, e o render thread passa 1,2 ms parado esperando
+a GPU. O argument table não compra vazão porque a validação que ele tira não é o custo.
+
+Os dois renderers, medidos:
+
+| perfil | fps | draws/frame | onde o tempo vai |
+|---|---:|---:|---|
+| `indie` (renderer próprio, padrão) | 780,7 | 72 | GPU ~1,5 ms; espera de in-flight 0,93 ms |
+| `none` (vanilla no backend Metal) | 370,2 | 1402 | CPU 1,23 ms; espera de fence 1,21 ms |
+
+Em ambos, o Metal 4 não tem onde ganhar: um é limitado pela GPU, o outro pela GPU no fence.
