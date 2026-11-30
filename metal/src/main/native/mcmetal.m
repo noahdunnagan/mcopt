@@ -512,8 +512,13 @@ static id<MTLCommandBuffer> cmd(Enc *enc) {
 			encCounters[0]++;
 			Present4 *p4 = &enc->ctx->present4;
 			// The previous copy reads the frame texture this one is about to write: wait for it, unless it already finished.
-			if (p4->enabled && p4->copyValue && p4->copyDone.signaledValue < p4->copyValue)
-				[enc->cmd encodeWaitForEvent:p4->copyDone value:p4->copyValue];
+			// The GPU-side wait is kept, but a classic command buffer waiting on an event signalled by an MTL4 queue is not
+			// something to rely on (that interop is what the remaining garbage frames pointed at), so the render thread also
+			// waits for the value here. 250 ms, so a lost feedback can never wedge the frame loop.
+			if (p4->enabled && p4->copyValue) {
+				[p4->copyDone waitUntilSignaledValue:p4->copyValue timeoutMS:250];
+				if (p4->copyDone.signaledValue < p4->copyValue) { /* keep going: never wedge the frame loop */ }
+			}
 		}
 	}
 	return enc->cmd;
@@ -1043,17 +1048,19 @@ static void present4Submit(Enc *enc, MCFrameDone *done) {
 		[p->options[k] addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
 			gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1;
 			dispatch_group_leave(done->group);
-			[cb release];  // the block's copy kept it alive; the GPU is done with it now
+			// The argument table binds resource IDs, not references: the source texture and the drawable have to outlive the
+			// GPU's use of them, so their retains (mc_present's) are dropped only here. Same for the command buffer.
+			[(id) src release];
+			[d release];
+			[cb release];
 		}];
 		[p->queue commit:&cb count:1 options:p->options[k]];
 		p->copyValue++;
 		[p->queue signalEvent:p->copyDone value:p->copyValue];  // the next frame's command buffer waits on this
 		[p->queue signalDrawable:d];
-		[d present];  // (the command buffer stays owned by its feedback block until the GPU finishes)
+		[d present];  // (textures and the command buffer stay owned by the feedback block until the GPU finishes)
 	}
 	paceWatch(d);
-	[d release];
-	[(id) src release];  // the retain mc_present took for the commit-time copy
 }
 
 // Commits everything recorded so far (the pre command buffer first). Returns the frame's completion handle (FrameDone) so
