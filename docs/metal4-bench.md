@@ -215,3 +215,23 @@ Números depois das duas correções (mesma cena, MTL4 on x off, 1 rodada cada, 
 | clássico | 845,1 | 1,125 ms | 3,38 ms | 295,5 |
 
 Jar instalado em `profiles/mcopt/mods/mcopt-0.3.0-alpha.2-metal4.jar`, sha256 `cd9fe11e…`.
+
+### O bug das manchas: diagnóstico final
+
+O vídeo do usuário resolveu: extraí 137 quadros (`ffmpeg -vf fps=20`), scaneei por magenta e o padrão
+apareceu — **regiões grandes de magenta puro (255,0,255) com ruído arco-íris** por cima do frame correto,
+também nas bordas de blocos e no hotbar. Isso é memória não inicializada sendo apresentada, não textura do jogo.
+
+Causa: a cópia do present (fila MTL4) lê a textura do frame enquanto o **frame seguinte** já a reescreve na
+fila clássica. No caminho clássico a cópia vive no mesmo command buffer, então a ordem é garantida; com a
+cópia em outra fila, nada ordenava as duas. Correção: a fila MTL4 sinaliza um `MTLSharedEvent` ao fim de cada
+cópia (`signalEvent` após o commit) e o command buffer do frame seguinte espera esse valor
+(`encodeWaitForEvent`, só quando ainda não foi sinalizado).
+
+Correções da mesma família que entraram junto: o handle de fim de frame cobre frame+cópia (retire do Java),
+o handle é objeto ObjC (o `mc_release` do Java), a textura do drawable entra no residency set, o command
+buffer da cópia só é liberado no feedback, e tabelas/options giram 4× (sem espera).
+
+Validação: **50 capturas de janela em 3 rodadas, 0 pixel magenta** (antes ~1 a cada 15). Hipóteses
+descartadas por teste: allocator novo por present, `own.int.animOnePass=false` + `own.int.atlasWrite=false`,
+e residência do drawable sozinha. O caminho clássico (`-Dmcopt.metal4=false`) serviu de controle: 20/20 capturas limpas.
