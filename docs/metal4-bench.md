@@ -192,3 +192,26 @@ separar o present numa CB clássica própria provavelmente daria o mesmo. Para s
 | **3** | renderer próprio + LOD + capture/rec (mesh/object stage, 17 binds) | mesma ordem de grandeza |
 
 Até lá, o perfil padrão (`indie`) continua desenhando o terreno no encoder clássico; o present já é Metal 4.
+
+### Correção pós-teste: manchas com VSync off e crash no retire
+
+Duas falhas apareceram no teste de jogo real (VSync off), ambas no contrato de fim de frame:
+
+1. **Manchas roxas / frame corrompido.** O Java libera o drawable e devolve a textura do frame ao jogo
+   quando o command buffer do frame termina (`MetalSurface.blitFromTexture` -> `afterGpuFinishes`,
+   `MetalEncoder.retire`). Com a cópia em outra fila, ela terminava *depois* disso: o jogo reescrevia a
+   textura enquanto a cópia lia. Correção: o handle que `mc_enc_commit` devolve (`MCFrameDone`) só
+   completa quando o command buffer do frame **e** o da cópia terminaram (`dispatch_group`), então
+   `cmdWait`/`cmdDone` e o retire carregam os dois.
+2. **SIGSEGV no `Native.release` durante o retire.** O handle virou um slot de ring (struct de C), mas o
+   `retire` do Java chama `mc_release` no handle -- `objc_msgSend` em memória crua. Correção: o handle é
+   um objeto ObjC (`MCFrameDone`), alocado por submit e liberado pelo próprio Java.
+
+Números depois das duas correções (mesma cena, MTL4 on x off, 1 rodada cada, sem hs_err):
+
+| build | fps | p50 | p99 | 1% low |
+|---|---:|---:|---:|---:|
+| MTL4 | 862,2 | 1,120 ms | 2,33 ms | 429,3 |
+| clássico | 845,1 | 1,125 ms | 3,38 ms | 295,5 |
+
+Jar instalado em `profiles/mcopt/mods/mcopt-0.3.0-alpha.2-metal4.jar`, sha256 `cd9fe11e…`.
