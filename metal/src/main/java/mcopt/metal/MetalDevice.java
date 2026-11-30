@@ -48,7 +48,10 @@ final class MetalDevice implements GpuDeviceBackend {
 	private final DeviceInfo info;
 
 	MetalDevice() throws BackendCreationException {
-		if (!Boolean.parseBoolean(System.getProperty("mcopt.metal4", "true"))) Native.metal4Off();
+		// The Metal 4 present path is opt-in (-Dmcopt.metal4=true); the classic in-frame present is the default until the
+		// whole frame is ported to one MTL4 command buffer.
+		if (Boolean.parseBoolean(System.getProperty("mcopt.metal4", "false"))) Native.metal4On();
+		else Native.metal4Off();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long name = stack.nmalloc(1, 256), err = stack.nmalloc(1, 1024);
 			this.ctx = Native.create(name, 256, err, 1024);

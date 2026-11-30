@@ -15,7 +15,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-static int metal4Off;  // -Dmcopt.metal4=false (Java calls mc_metal4_off before mc_create) or MCOPT_METAL4=0
+// The Metal 4 present path is opt-in: -Dmcopt.metal4=true (Java calls mc_metal4_on before mc_create) or MCOPT_METAL4=1.
+// Its presentation and cross-queue ordering are not trustworthy enough to be the default yet; the classic in-frame path is.
+static int metal4On, metal4Off;
+void mc_metal4_on(void) { metal4On = 1; }
 void mc_metal4_off(void) { metal4Off = 1; }
 
 
@@ -82,8 +85,9 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 		// Metal 4 (macOS 26+): the drawable's copy/present pass gets its own MTL4 command buffer and argument table; the
 		// frame's command buffer signals a shared event that the MTL4 queue waits on, and signalDrawable/present hand the
 		// drawable over. MCOPT_METAL4=0 keeps the classic in-frame encode for A/B.
-		const char *m4off = getenv("MCOPT_METAL4");
-		if ([device supportsFamily:MTLGPUFamilyMetal4] && !metal4Off && !(m4off && strcmp(m4off, "0") == 0)) {
+		const char *m4env = getenv("MCOPT_METAL4");
+		int m4 = metal4On || (m4env && strcmp(m4env, "1") == 0);
+		if ([device supportsFamily:MTLGPUFamilyMetal4] && m4 && !metal4Off && !(m4env && strcmp(m4env, "0") == 0)) {
 			Present4 *p = &ctx->present4;
 			MTL4ArgumentTableDescriptor *ad = [[MTL4ArgumentTableDescriptor new] autorelease];
 			ad.maxBufferBindCount = 1;
@@ -1048,8 +1052,10 @@ static void present4Submit(Enc *enc, MCFrameDone *done) {
 		[p->options[k] addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
 			gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1;
 			dispatch_group_leave(done->group);
-			// The argument table binds resource IDs, not references: the source texture and the drawable have to outlive the
-			// GPU's use of them, so their retains (mc_present's) are dropped only here. Same for the command buffer.
+			// Present only once the GPU wrote the drawable: with the classic presentDrawable the presentation is scheduled
+			// for the command buffer's completion, but MTLDrawable's present is not. Presenting right after the commit let
+			// the compositor show a half-written drawable (garbage regions). Then drop the retains this copy held.
+			[d present];
 			[(id) src release];
 			[d release];
 			[cb release];
@@ -1058,7 +1064,6 @@ static void present4Submit(Enc *enc, MCFrameDone *done) {
 		p->copyValue++;
 		[p->queue signalEvent:p->copyDone value:p->copyValue];  // the next frame's command buffer waits on this
 		[p->queue signalDrawable:d];
-		[d present];  // (textures and the command buffer stay owned by the feedback block until the GPU finishes)
 	}
 	paceWatch(d);
 }
