@@ -1,0 +1,8 @@
+{
+	"required": true,
+	"package": "mcopt.metal.absorb.dynamic_fps.mixin",
+	"plugin": "mcopt.metal.absorb.dynamic_fps.DynamicFpsMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": ["DynamicFpsMixin"],
+	"injectors": { "defaultRequire": 0 }
+}

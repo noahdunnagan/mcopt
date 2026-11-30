@@ -1,0 +1,8 @@
+{
+	"required": true,
+	"package": "mcopt.metal.absorb.distanthorizons.mixin",
+	"plugin": "mcopt.metal.absorb.distanthorizons.DistantHorizonsMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": ["SectionFadeMixin"],
+	"injectors": { "defaultRequire": 0 }
+}

@@ -1,0 +1,8 @@
+{
+	"required": true,
+	"package": "mcopt.metal.absorb.c2me.mixin",
+	"plugin": "mcopt.metal.absorb.c2me.C2meMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": ["ServerChunkCacheLightMixin"],
+	"injectors": { "defaultRequire": 0 }
+}
