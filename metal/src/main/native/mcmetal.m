@@ -15,6 +15,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+static int metal4Off;  // -Dmcopt.metal4=false (Java calls mc_metal4_off before mc_create) or MCOPT_METAL4=0
+void mc_metal4_off(void) { metal4Off = 1; }
+
 #define FAN_PRIMITIVE 5
 #define FAN_MAX_VERTICES 65536  // vanilla fans are 10-18 vertices (sky, sunrise, debug shapes)
 
@@ -79,7 +82,7 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 		// frame's command buffer signals a shared event that the MTL4 queue waits on, and signalDrawable/present hand the
 		// drawable over. MCOPT_METAL4=0 keeps the classic in-frame encode for A/B.
 		const char *m4off = getenv("MCOPT_METAL4");
-		if ([device supportsFamily:MTLGPUFamilyMetal4] && !(m4off && strcmp(m4off, "0") == 0)) {
+		if ([device supportsFamily:MTLGPUFamilyMetal4] && !metal4Off && !(m4off && strcmp(m4off, "0") == 0)) {
 			Present4 *p = &ctx->present4;
 			MTL4ArgumentTableDescriptor *ad = [[MTL4ArgumentTableDescriptor new] autorelease];
 			ad.maxBufferBindCount = 1;
@@ -992,10 +995,11 @@ static void present4Submit(Enc *enc, MCFrameDone *done) {
 	id<CAMetalDrawable> d = enc->presentDrawable;
 	id<MTLTexture> src = enc->presentSrc;
 	enc->presentDrawable = nil;
-	enc->presentSrc = nil;
+	enc->presentSrc = nil;  // (released below, after the copy was encoded)
 	enc->presentPending = 0;
 	if (!d) {
 		dispatch_group_leave(done->group);  // entered by mc_enc_commit for this copy buffer
+		[(id) src release];
 		return;
 	}
 	@autoreleasepool {
@@ -1032,6 +1036,7 @@ static void present4Submit(Enc *enc, MCFrameDone *done) {
 	}
 	paceWatch(d);
 	[d release];
+	[(id) src release];  // the retain mc_present took for the commit-time copy
 }
 
 // Commits everything recorded so far (the pre command buffer first). Returns the frame's completion handle (FrameDone) so
@@ -1906,8 +1911,9 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 		endBlit(enc);
 		endRender(enc);
 		if (enc->presentDrawable) [enc->presentDrawable release];  // (a present that was never committed)
+		if (enc->presentSrc) [(id) enc->presentSrc release];
 		enc->presentDrawable = [drawable retain];
-		enc->presentSrc = src;
+		enc->presentSrc = [(id) src retain];  // used at commit time, after this call returns: hold it until the copy is submitted
 		enc->presentEncodedAt = CACurrentMediaTime();
 		enc->presentPending = 1;
 		paceWatch(drawable);

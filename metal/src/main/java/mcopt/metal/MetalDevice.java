@@ -48,6 +48,7 @@ final class MetalDevice implements GpuDeviceBackend {
 	private final DeviceInfo info;
 
 	MetalDevice() throws BackendCreationException {
+		if (!Boolean.parseBoolean(System.getProperty("mcopt.metal4", "true"))) Native.metal4Off();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long name = stack.nmalloc(1, 256), err = stack.nmalloc(1, 1024);
 			this.ctx = Native.create(name, 256, err, 1024);
