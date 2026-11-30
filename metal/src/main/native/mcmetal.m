@@ -107,6 +107,8 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 }
 
 uint64_t mc_max_buffer_length(Ctx *ctx) { return ctx->device.maxBufferLength; }
+// 1 when the backend submits its presentation through the Metal 4 queue (the F3 driver label follows this).
+int mc_metal4(Ctx *ctx) { return ctx->present4.enabled; }
 static int poolRelease(id obj);
 void mc_release(id obj) {
 	if (!poolRelease(obj)) [obj release];

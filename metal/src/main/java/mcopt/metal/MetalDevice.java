@@ -52,8 +52,10 @@ final class MetalDevice implements GpuDeviceBackend {
 			long name = stack.nmalloc(1, 256), err = stack.nmalloc(1, 1024);
 			this.ctx = Native.create(name, 256, err, 1024);
 			if (this.ctx == 0) throw new BackendCreationException("Metal unavailable: " + MemoryUtil.memUTF8(err), BackendCreationException.Reason.PLATFORM_ERROR);
+			// F3's driver line names the API path the backend actually submits with: Metal 4 once the present pass runs on
+			// the MTL4 queue (native), Metal 3 otherwise (older macOS, MCOPT_METAL4=0, or no Metal 4 family).
 			this.info = new DeviceInfo(
-				MemoryUtil.memUTF8(name), "Apple", "Metal 3 (mcopt)", true, "Metal", 1.0F,
+				MemoryUtil.memUTF8(name), "Apple", Native.metal4(this.ctx) ? "Metal 4 (mcopt)" : "Metal 3 (mcopt)", true, "Metal", 1.0F,
 				new DeviceLimits(16, 256, 16384, Native.maxBufferLength(this.ctx), Integer.MAX_VALUE, 8, Integer.MAX_VALUE),
 				// Every multi-draw form is a native loop of Metal draws, so all of them are "supported".
 				new DeviceFeatures(true, true, true, true, true, true, true, true),
