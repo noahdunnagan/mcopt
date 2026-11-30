@@ -1,0 +1,121 @@
+# Metal 4 vs Metal 3 — vale a pena no mcopt?
+
+Medido em 2026-11-30, Apple M4 (10 núcleos de GPU, 24 GB), macOS 27.2.1, SDK 27.2, Metal 4
+suportado (`MTLGPUFamilyMetal4` = 1). Mundo: `bench/world-pristine` do aluminium, câmera parada em
+`-24,80,61` (look 0,10), noon, RD16, 1920x899, VSync off, 8 s de aquecimento + 20 s medidos.
+
+**Resumo: Metal 4 não é alavanca de fps neste renderer.** O frame é limitado pela GPU (~1,5 ms) e o
+encode de todos os draws custa ~0,02 ms. Portar o backend para argument tables (obrigatório no
+`MTL4RenderCommandEncoder`) traz cauda de encode melhor e **nenhum** ganho de vazão — não vale o
+refactor. O fps mora na geometria da GPU, não na API.
+
+## 1. O jogo: onde o frame vai
+
+Instância `bench/mcopt` com o jar do fork, `-Dmcopt.own.int.frameLog=true` +
+`-Dmcopt.metal.gpuCount=true` (instrumentação; o fps abaixo é medido **com** ela, então vale como
+estrutura, não como número de release — ver §2).
+
+| grandeza (p50/frame) | valor |
+|---|---|
+| wall do frame | 1,499 ms |
+| CPU do render thread | 0,492 ms |
+| região `render` | 0,339 ms |
+| espera de command buffer em voo | **0,927 ms** |
+| espera de drawable / pacer / fence | ~0 |
+| passes por frame | 4 |
+| command buffers (main + pre) | 1 + 1 |
+| draws por frame | **72** (p95 77) |
+| encoders | 3 |
+
+Leitura: o render thread entrega o frame em ~0,5 ms de CPU e **espera a GPU** o resto. Com 72 draws
+por frame, o encode inteiro é ~0,1% do frame. Não há CPU a economizar na API.
+
+Geometria por frame (3 frames amostrados, prims por pipeline):
+
+| pipeline | prims/frame |
+|---|---:|
+| `own translucent` | ~281k |
+| `own solid` | ~65k |
+| `minecraft:pipeline/clouds` | ~19,6k |
+| `own cutout` | ~8,4k |
+
+O peso está no terreno translúcido + sólido e nas nuvens, como draw/estado de GPU — exatamente o que
+Metal 4 **não** muda.
+
+## 2. O build do fork rende o mesmo que o jar do autor
+
+Mesma cena, sem instrumentação, 20 s:
+
+| jar | fps | p50 | p99 | 1% low |
+|---|---:|---:|---:|---:|
+| `mcopt-0.3.0-alpha.2.jar` (release) | 799,1 | 1,100 ms | 4,831 ms | 207,0 |
+| fork compilado local (`tools/release`) | 780,7 | 1,123 ms | 4,907 ms | 203,8 |
+
+Diferença dentro da variação entre rodadas (~5–10%, documentada no BENCHMARKS do aluminium). O build
+local é fiel; as medições abaixo valem para o fork.
+
+## 3. Metal 4 x Metal 3 no encode (caso de estresse)
+
+Como 72 draws é pouco para separar as APIs, o bench isolado usa **8 passes × 180 draws = 1440
+draws/frame** (20× o jogo), com o bind por draw que o mcopt faz: vertex buffer com offset, uniform
+com offset, atlas, sampler. Metal 3 = 4 chamadas de encoder por draw; Metal 4 = 4 escritas numa
+`MTL4ArgumentTable` ligada uma vez por pass e mutada entre draws (o padrão recomendado pela Apple,
+não uma tabela por draw), com o index buffer virando `MTLGPUAddress` na chamada.
+
+`tools/metal4_bench.m`, 3 rodadas, mesmo binário:
+
+| caminho | p50 | p95 | p99 | média |
+|---|---|---|---|---|
+| Metal 3 | 0,19 / 0,19 / 0,20 ms | 0,48 / 0,43 / 0,39 ms | 0,91 / 0,66 / 0,48 ms | 0,22 / 0,23 / 0,23 ms |
+| Metal 4 | 0,21 / 0,21 / 0,21 ms | 0,23 / 0,24 / 0,22 ms | 0,38 / 0,39 / 0,23 ms | 0,22 / 0,22 / 0,22 ms |
+
+- **Vazão: empate** (média 0,22–0,23 ms/frame). p50 do Metal 4 é ~0,01–0,02 ms pior.
+- **Cauda: Metal 4 leva** — p95 ~0,23 ms contra ~0,4 ms e p99 0,23–0,39 contra 0,48–0,91 ms.
+- **Pixels: idênticos** (0 bytes diferentes em 8.294.400 nas três rodadas).
+- **GPU: não comparável.** `MTL4CommitFeedback.GPUStartTime/GPUEndTime` e o par do command buffer
+  clássico não medem a mesma janela (0,05 ms × 0,28 ms com saída idêntica). Não usar como ganho.
+- Variante sem `attributeStride` (stride assado no pipeline): 0,22 ms, mesma ordem.
+
+## 4. Veredito
+
+1. **Não** portar o backend para Metal 4 agora. O custo é reescrever todo bind (backend, terreno
+   próprio, LOD, rec) para argument tables; o retorno medido é zero de fps e cauda de encode menor
+   num caminho que já não é gargalo.
+2. Se a cauda do render thread aparecer como problema (frameLog com `renderUs`/`inflightUs` altos),
+   aí sim o caminho Metal 4 tem argumento — com número na mão, não por antecipação.
+3. Do Metal 4, sem tocar em encoder, sobra: `MTL4PipelineDataSetSerializer` (startup, não fps) e os
+   encoders suspensos/retomados entre command buffers (só junto com o port).
+
+## 5. Onde o fps realmente está
+
+Pelas próprias medições: GPU por frame ~1,5 ms, dominada por `own translucent` (~281k prims/frame),
+`own solid` (~65k) e nuvens (~19,6k prims). Os ângulos com retorno, em ordem de custo/benefício:
+
+- oclusão/unidade do translúcido (já existe `uocc`; medir o que sobrou com `-Dmcopt.metal.trace`);
+- as 4 passes por frame (store/load de cor e profundidade — `loadAction/storeAction` por pass);
+- nuvens (19,6k prims/frame num mundo sem nuvem dinâmica necessária — custo fixo);
+- far terrain (`mcopt.lod=true`) deslocando o custo de near terrain para mesh LOD.
+
+## Reproduzir
+
+```bash
+# microbench (não entra no jar)
+clang -fno-objc-arc -O2 -Wall -arch arm64 -mmacosx-version-min=26.0 \
+  -framework Metal -framework Foundation -framework CoreVideo -framework QuartzCore \
+  -o /tmp/m4bench tools/metal4_bench.m
+/tmp/m4bench       # os dois caminhos + comparação de pixel
+/tmp/m4bench 1     # só Metal 3
+/tmp/m4bench 2     # só Metal 4
+/tmp/m4bench 3     # só Metal 4 sem attributeStride
+
+# jogo (instância do aluminium)
+cd ~/Documents/aluminium
+cp "<fork>/dist/mcopt-0.3.0-alpha.2.jar" bench/mcopt/mods/mcopt.jar
+rm -rf "bench/mcopt/saves/Bench World" && cp -R bench/world-pristine "bench/mcopt/saves/Bench World"
+caffeinate -dims tools/bench_lock.sh python3 tools/launch.py --dir bench/mcopt \
+  --label mcopt-fork --world "Bench World" --width 1920 --height 1080 \
+  --jvm-arg=-Daluminium.backend.disabled=true --jvm-arg=-Daluminium.bench.still=true \
+  --jvm-arg=-Daluminium.bench.pos=-24,80,61 --jvm-arg=-Daluminium.bench.look=0,10 \
+  --jvm-arg=-Daluminium.bench.time=noon --jvm-arg=-Daluminium.bench.clean=true \
+  --jvm-arg=-Daluminium.bench.seconds=12
+```
