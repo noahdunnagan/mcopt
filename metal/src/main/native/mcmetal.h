@@ -1,9 +1,28 @@
 // Shared between mcmetal.m (the backend), mcterrain.m (terrain culling) and mcprobe.m (the debug visibility probe).
 #import <Metal/Metal.h>
 
+@protocol CAMetalDrawable;
+
+// The drawable's copy/present pass, encoded in its own Metal 4 command buffer (the frame's own command buffer still
+// uses the classic encoder in this stage of the port). The frame's command buffer signals the shared event and the MTL4
+// queue waits on it, so the copy reads the finished frame; signalDrawable then hands the drawable over and present shows it.
+typedef struct {
+	id<MTL4CommandQueue> queue;
+	id<MTL4CommandAllocator> alloc;
+	id<MTL4ArgumentTable> table;
+	MTL4RenderPassDescriptor *pass;  // kept: the drawable's texture changes per frame, everything else doesn't
+	MTL4CommitOptions *options;  // one, reused: the feedback handler is added per commit (a commit consumes them)
+	id<MTLSharedEvent> event;
+	id<MTLResidencySet> residency;
+	id<MTLTexture> residentSrc;  // the last copy source added to the residency set
+	uint64_t value;
+	int enabled;
+} Present4;
+
 typedef struct {
 	id<MTLDevice> device;
 	id<MTLCommandQueue> queue;
+	Present4 present4;
 	id<MTLLibrary> builtins;
 	id<MTLRenderPipelineState> present;  // flips the frame into the drawable (same row order as GL/Vulkan)
 	id<MTLSamplerState> presentSampler;
@@ -62,6 +81,12 @@ typedef struct {
 	// whether anything in it wrote depth since (a pipeline whose depth state writes, an in-place depth clear)
 	int tlDepthCleared, tlDepthWritten;
 	float tlDepthClearValue;
+	// Metal 4: mc_present stashes the drawable and its source here; mc_enc_commit encodes and submits the copy pass after
+	// committing the frame's command buffer (which signals the event the copy waits on).
+	id<CAMetalDrawable> presentDrawable;
+	id<MTLTexture> presentSrc;
+	double presentEncodedAt;
+	int presentPending;
 } Enc;
 
 id<MTLCommandBuffer> mc_pre(Enc *enc);
