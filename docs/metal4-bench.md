@@ -153,3 +153,42 @@ Os dois renderers, medidos:
 | `none` (vanilla no backend Metal) | 370,2 | 1402 | CPU 1,23 ms; espera de fence 1,21 ms |
 
 Em ambos, o Metal 4 não tem onde ganhar: um é limitado pela GPU, o outro pela GPU no fence.
+
+## 7. Etapa 1 do swap: present no Metal 4 (branch `metal4`)
+
+Primeira fatia do swap que fecha um frame inteiro e é verificável: o **copy+present do drawable** sai do
+command buffer do frame e vira um `MTL4CommandBuffer` numa `MTL4CommandQueue`.
+
+- o command buffer do frame codifica um `MTLSharedEvent`; a fila MTL4 espera por esse valor, então a cópia só
+  amostra o frame depois que ele terminou;
+- o pass usa `MTL4RenderCommandEncoder` + `MTL4ArgumentTable` (textura do frame + sampler) e o draw de 3
+  vértices do pipeline de present que já existia;
+- a textura de origem entra num `MTLResidencySet` da fila (residência explícita, que no Metal 4 é
+  responsabilidade da aplicação);
+- depois do commit: `signalDrawable` + `present`; o `gpuLatency` que o pacer usa sai do feedback do commit;
+- `MCOPT_METAL4=0` volta ao caminho clássico (A/B). Deployment target do nativo foi para 26.0 (o mod já
+  exigia macOS 26).
+
+### Resultado (mesma cena, 2 rodadas válidas por lado; as rodadas 3 saíram do protocolo)
+
+| build | fps | p50 | p99 | 1% low |
+|---|---:|---:|---:|---:|
+| present MTL4 | 791,4 / 774,9 | 1,200 / 1,222 ms | **2,90 / 2,90 ms** | **345 / 345 fps** |
+| clássico (na mesma CB) | 774,9 / 776,6 | 1,125 / 1,127 ms | 4,96 / 4,84 ms | 202 / 207 fps |
+
+- vazão: igual dentro da variação (~±1%);
+- **cauda: p99 −41% e 1% low +69%**;
+- p50 paga ~0,08 ms (o commit extra na fila MTL4 + o evento).
+
+Ressalva honesta: o ganho vem de **tirar a cópia+present do command buffer do frame**, não da API em si —
+separar o present numa CB clássica própria provavelmente daria o mesmo. Para separar "arquitetura" de
+"API" falta o terceiro braço (split em MTL3); é o próximo experimento natural.
+
+### O que falta para o swap inteiro
+
+| etapa | escopo | tamanho |
+|---|---|---|
+| **2** | passes/binds/draws/blits do frame no MTL4 (backend) | ~250 pontos de contato: 51 CBs, 87 binds clássicos, 23 blits |
+| **3** | renderer próprio + LOD + capture/rec (mesh/object stage, 17 binds) | mesma ordem de grandeza |
+
+Até lá, o perfil padrão (`indie`) continua desenhando o terreno no encoder clássico; o present já é Metal 4.
