@@ -1470,7 +1470,13 @@ void *mc_enc_commit(Enc *enc) {
 void mc_cmd_wait(void *h) { MCFrameDone *d = h; dispatch_group_wait(d->group, DISPATCH_TIME_FOREVER); }
 int mc_cmd_done(void *h) { MCFrameDone *d = h; return dispatch_group_wait(d->group, DISPATCH_TIME_NOW) == 0; }
 // Nothing recorded since the last commit: no command buffer open (-Dmcopt.cpu.fence).
-int mc_enc_empty(Enc *enc) { return enc->cmd == nil && enc->pre == nil; }
+int mc_enc_empty(Enc *enc) {
+	// "nothing recorded since the last commit" -> no command buffer (classic or Metal 4) and no open encoder. Without the
+	// Metal 4 fields this returned true on every frame of the Metal 4 path, which breaks the game's fence bookkeeping
+	// (it then reuses a stale fence index and uploads stop being ordered).
+	return enc->cmd == nil && enc->pre == nil && enc->cb4 == nil && enc->render == nil && enc->r4 == nil
+		&& enc->blit == nil && enc->blit4 == nil;
+}
 double mc_cmd_gpu_us(void *h) { MCFrameDone *d = h; return (d->end - d->start) * 1e6; }  // (the frame's, not the copy's)
 double mc_cmd_gpu_end(void *h) { MCFrameDone *d = h; return d->end; }
 double mc_cmd_gpu_start(void *h) { MCFrameDone *d = h; return d->start; }
