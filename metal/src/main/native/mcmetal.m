@@ -2477,6 +2477,7 @@ void mc_clear_rect(Enc *enc, id<MTLTexture> color, id<MTLTexture> depthTex, floa
 // ---- surface ----
 
 void mc_layer_configure(Ctx *ctx, CAMetalLayer *layer, int width, int height, int vsync) {
+	if (getenv("MCOPT_METAL4_LOG")) fprintf(stderr, "mcopt-metal4: layer configure %p %dx%d vsync %d\n", (void *) layer, width, height, vsync);
 	layer.device = ctx->device;
 	layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 	layer.framebufferOnly = YES;
@@ -2582,7 +2583,17 @@ void mc_sleep_precise(int64_t ns) {
 
 id<CAMetalDrawable> mc_layer_next(CAMetalLayer *layer) {
 	@autoreleasepool {
-		return [[layer nextDrawable] retain];
+		id<CAMetalDrawable> d = [[layer nextDrawable] retain];
+		if (getenv("MCOPT_METAL4_LOG")) {
+			static double last;
+			double now = CACurrentMediaTime();
+			if (now - last >= 1.0) {
+				last = now;
+				fprintf(stderr, "mcopt-metal4: layer next %p -> drawable %p %lux%lu\n", (void *) layer, (void *) d,
+					(unsigned long) (d ? d.texture.width : 0), (unsigned long) (d ? d.texture.height : 0));
+			}
+		}
+		return d;
 	}
 }
 
