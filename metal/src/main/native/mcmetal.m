@@ -35,6 +35,11 @@ static int m4ClearLog;
 static int m4Log;
 // MCOPT_METAL4_READBACK=1: every N presents, copy a 32x32 centre block of the frame texture into a shared buffer and print
 // its average colour. Tells "the world never reached the frame texture" from "the present pass never wrote the drawable".
+// MCOPT_METAL4_DUMPTEX=1: once, copy the largest texture the game binds (the block atlas / GUI atlas) into a shared buffer
+// and save it as PPM in the commit feedback. Tells whether the atlas upload worked (colourful) or not (uniform).
+static id<MTLTexture> m4DumpTex[4];
+static id<MTLBuffer> m4DumpBuf[4];
+static int m4DumpPending, m4DumpCount;
 static id<MTLBuffer> m4probeBuf; /* (allocated with the first frame path present) */
 static id<MTLBuffer> m4passBuf;  /* same block, but copied from the last render pass's colour attachment */
 static id<MTLTexture> m4lastPassTarget;
@@ -1313,6 +1318,24 @@ void *mc_enc_commit(Enc *enc) {
 			return done;
 		}
 		if (m4Log) fprintf(stderr, "mcopt-metal4: commit cb %p (present %d)\n", (void *) cb, enc->presentDrawable ? 1 : 0);
+		if (getenv("MCOPT_METAL4_DUMPTEX") && m4DumpCount > 0 && m4DumpCount <= 4) {
+			fprintf(stderr, "mcopt-metal4: dump encode at commit (%d textures)\n", m4DumpCount);
+			id<MTL4ComputeCommandEncoder> c = nil;
+			for (int i = 0; i < m4DumpCount; i++) {
+				id<MTLTexture> t = m4DumpTex[i];
+				NSUInteger w = t.width, h = t.height;
+				if (w * h > 4096 * 4096) continue;
+				if (!m4DumpBuf[i]) m4DumpBuf[i] = [enc->ctx->device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+				if (m4DumpBuf[i].length < w * h * 4) continue;
+				m4resident(enc, m4DumpBuf[i]);
+				@autoreleasepool {
+					if (!c) c = [cb computeCommandEncoder];  // (enc->cb4 is already nil here: the commit took it)
+					[c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+						sourceSize:MTLSizeMake(w, h, 1) toBuffer:m4DumpBuf[i] destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+				}
+			}
+			if (c) { [c endEncoding]; m4DumpPending = 1; }
+		}
 		[cb endCommandBuffer];
 		Metal4Frame *m = &enc->ctx->m4;
 		id<CAMetalDrawable> d = enc->presentDrawable;
@@ -1328,6 +1351,24 @@ void *mc_enc_commit(Enc *enc) {
 			if (deferPresent && d) [d present];  // (alternative to the immediate present below; the drawable was signalled)
 			m4Feedbacks++;
 			m4probeReport();
+			if (m4DumpPending) {
+				m4DumpPending = 0;
+				fprintf(stderr, "mcopt-metal4: dump write in feedback\n");
+				for (int i = 0; i < m4DumpCount && i < 4; i++) {
+					id<MTLTexture> t = m4DumpTex[i];
+					NSUInteger w = t.width, h = t.height;
+					const uint8_t *p = m4DumpBuf[i].contents;
+					char path[64];
+					snprintf(path, sizeof path, "/tmp/m4-tex-%d.ppm", i);
+					FILE *f = fopen(path, "wb");
+					if (!f) continue;
+					fprintf(f, "P6\n%lu %lu\n255\n", (unsigned long) w, (unsigned long) h);
+					for (NSUInteger k = 0; k < w * h; k++) { uint8_t rgb[3] = {p[k * 4], p[k * 4 + 1], p[k * 4 + 2]}; fwrite(rgb, 1, 3, f); }
+					fclose(f);
+					fprintf(stderr, "mcopt-metal4: texture %d dump %lux%lu (fmt %lu) -> %s\n", i, (unsigned long) w, (unsigned long) h,
+						(unsigned long) t.pixelFormat, path);
+				}
+			}
 			m4stats();
 			done->start = fb.GPUStartTime;
 			done->end = fb.GPUEndTime;
@@ -2239,6 +2280,16 @@ void mc_r_texture(Enc *enc, int index, id<MTLTexture> texture, id<MTLSamplerStat
 	if (enc->ctx->m4.enabled) {
 		m4resident(enc, texture);
 		if (index > m4MaxTex) { m4MaxTex = index; if (m4Log) fprintf(stderr, "mcopt-metal4: texture bind index %d (table max 31)\n", index); }
+		if (getenv("MCOPT_METAL4_DUMPTEX") && texture.width * texture.height >= 64 * 64) {
+			int known = 0;
+			for (int i = 0; i < m4DumpCount && i < 4; i++) if (m4DumpTex[i] == texture) known = 1;
+			if (!known && m4DumpCount < 4) {
+				m4DumpTex[m4DumpCount] = [texture retain];  // (debug probe: hold it)
+				fprintf(stderr, "mcopt-metal4: dump candidate %d: %lux%lu fmt %lu index %d\n", m4DumpCount,
+					(unsigned long) texture.width, (unsigned long) texture.height, (unsigned long) texture.pixelFormat, index);
+				m4DumpCount++;
+			}
+		}
 		[enc->vt4 setTexture:texture.gpuResourceID atIndex:index];
 		[enc->ft4 setTexture:texture.gpuResourceID atIndex:index];
 		if (sampler) {

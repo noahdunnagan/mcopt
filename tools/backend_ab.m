@@ -54,7 +54,8 @@ static const char *kMSL =
 	"struct Col { float4 c; };\n"
 	"fragment float4 fs_uniform(constant Col &col [[buffer(0)]]) { return col.c; }\n"
 	"fragment float4 fs_const() { return float4(0.2, 0.4, 0.6, 1.0); }\n"
-	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(0, 0)); }\n";
+	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(0, 0)); }\n"
+	"fragment float4 fs_tex_uv(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(in.uv * 64.0)); }\n";
 
 static Ctx *ctx;
 static id<MTLTexture> tex;
@@ -112,6 +113,7 @@ int main(int argc, char **argv) {
 		id<MTLRenderPipelineState> pConst = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_const", colorDesc, err, sizeof err);
 		id<MTLRenderPipelineState> pVbuf = mc_pipeline_new(ctx, lib, "vs_vbuf", lib, "fs_const", vbufDesc, err, sizeof err);
 		id<MTLRenderPipelineState> pTex = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex", colorDesc, err, sizeof err);
+		id<MTLRenderPipelineState> pTexUv = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex_uv", colorDesc, err, sizeof err);
 		if (!pUniform || !pConst || !pVbuf || !pTex) { fprintf(stderr, "backend_ab: pipeline: %s\n", err); return 2; }
 		(void) pConst;
 
@@ -164,6 +166,25 @@ int main(int argc, char **argv) {
 			mc_r_index(enc, ib, 0);
 			mc_r_draw_indexed(enc, 3, 1, 0, 0, 0);
 			finish(enc, "D-indexed");
+		}
+		// J: a 64x64 texture uploaded from a buffer with bytesPerRow 256, sampled by UV (the block-atlas path: sprite
+		// uploads then mip/sampling).
+		{
+			id<MTLTexture> atlas = mc_texture_new(ctx, 70, 64, 64, 1, 1, 1, 0);
+			id<MTLBuffer> src = mc_buffer_new(ctx, 64 * 64 * 4);
+			unsigned char *p = (unsigned char *) mc_buffer_contents(src);
+			for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+				unsigned char *q = p + (y * 64 + x) * 4;
+				q[0] = (unsigned char) (x * 4); q[1] = (unsigned char) (y * 4); q[2] = 128; q[3] = 255;
+			}
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, src, 0, 256, 64 * 256, atlas, 0, 0, 0, 0, 64, 64);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			Enc *enc = frame(0.5f, 0.5f, 0.5f);
+			mc_r_pipeline(enc, pTexUv, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, atlas, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "J-upload-64x64");
 		}
 		// F: two draws in ONE pass with different uniforms: the second must win (argument-table snapshot per draw)
 		{
