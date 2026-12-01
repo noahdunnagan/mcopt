@@ -596,7 +596,7 @@ static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 	m4Frames++;
 	[enc->cb4 beginCommandBufferWithAllocator:m->alloc[enc->m4slot]];
 	[enc->cb4 useResidencySet:m->residency];
-	m->bytesOffset = 0;
+	enc->bytesOffset = 0;
 	return enc->cb4;
 }
 
@@ -1269,7 +1269,7 @@ void *mc_enc_commit(Enc *enc) {
 			[m->queue signalDrawable:d];
 			[d present];
 		}
-		m->bytesOffset = 0;
+		enc->bytesOffset = 0;
 		return done;
 	}
 	double t = 0;
@@ -1964,12 +1964,12 @@ static void *m4bytes(Enc *enc, int length) {
 	Metal4Frame *m = &enc->ctx->m4;
 	uint64_t need = ((uint64_t) length + 255) & ~(uint64_t) 255;
 	id<MTLBuffer> b = m->bytes[enc->m4slot];
-	if (m->bytesOffset + need > b.length) {
+	if (enc->bytesOffset + need > b.length) {
 		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: byte staging overflow (%d bytes), binding skipped\n", length);
 		return NULL;
 	}
-	void *p = (uint8_t *) b.contents + m->bytesOffset;
-	m->bytesOffset += need;
+	void *p = (uint8_t *) b.contents + enc->bytesOffset;
+	enc->bytesOffset += need;
 	m4resident(enc, b);
 	return p;
 }

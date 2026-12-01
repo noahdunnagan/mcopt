@@ -53,7 +53,6 @@ typedef struct {
 	id<MTL4CommandAllocator> alloc[M4_SLOTS];
 	id<MTLResidencySet> residency;
 	id<MTLBuffer> bytes[M4_SLOTS];  // staging for mc_r_bytes: setVertexBytes has no MTL4 equivalent
-	uint64_t bytesOffset;
 	id<MTLBuffer> resident[1024];   // resources already added to the residency set (by pointer)
 	int residentCount;
 	int slot;
@@ -136,6 +135,7 @@ typedef struct {
 	id<MTL4ComputeCommandEncoder> blit4;
 	id<MTL4ArgumentTable> vt4, ft4;
 	int m4slot;
+	uint64_t bytesOffset;  // (per encoder: an upload encoder resetting a shared offset would overwrite uniforms the frame already references)
 } Enc;
 
 id<MTLCommandBuffer> mc_pre(Enc *enc);
