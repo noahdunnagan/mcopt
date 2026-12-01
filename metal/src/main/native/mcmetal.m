@@ -31,6 +31,7 @@ static long m4Frames, m4Commits, m4Presents, m4Feedbacks, m4Draws, m4Passes;
 static int m4MaxBuf = -1, m4MaxTex = -1;
 static long m4DrawIndexed, m4DrawIndirect, m4DrawMulti;
 static long m4NilPso, m4NilEnc;  // (draws dropped: no pipeline state or no encoder)
+static int m4ClearLog;
 static int m4Log;
 // MCOPT_METAL4_READBACK=1: every N presents, copy a 32x32 centre block of the frame texture into a shared buffer and print
 // its average colour. Tells "the world never reached the frame texture" from "the present pass never wrote the drawable".
@@ -1758,6 +1759,18 @@ static MTLRenderPassDescriptor *keptPass(Enc *enc, int count, id<MTLTexture> con
  */
 // Metal 4: builds a MTL4RenderPassDescriptor with the same attachment/load/store semantics and opens the MTL4 encoder with
 // the two argument tables already set. There is no in-place depth clear shortcut here: the pass is rebuilt, which is exact.
+// MCOPT_BINDLOG=1: the clear colours of the first render passes (both paths), to compare them 1:1.
+static void clearlog(const char *path, int count, id<MTLTexture> const *colors, const float *clears, id<MTLTexture> depth) {
+	if (!getenv("MCOPT_BINDLOG") || m4ClearLog >= 40) return;
+	for (int i = 0; i < count; i++) {
+		if (!colors[i] || clears[i * 5] == 0) continue;
+		m4ClearLog++;
+		const float *c = clears + i * 5;
+		fprintf(stderr, "mcopt-clearlog %s: #%d mode %g color %.4f %.4f %.4f %.4f target %lux%lu depth %s\n", path, m4ClearLog,
+			c[0], c[1], c[2], c[3], c[4], (unsigned long) colors[i].width, (unsigned long) colors[i].height, depth ? "yes" : "no");
+	}
+}
+
 static void m4tables(Enc *enc) {
 	MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
 	ad.maxBufferBindCount = 31;   // (vanilla's highest binding index + headroom)
@@ -1773,6 +1786,7 @@ static int m4RenderBegin(Enc *enc, int count, id<MTLTexture> const *colors, cons
 	id<MTLTexture> depth, int clearDepth, float depthValue, int width, int height) {
 	endBlit4(enc);
 	endRender(enc);
+	clearlog("m4", count, colors, clears, depth);
 	enc->colorCount = count;
 	memcpy(enc->colors, colors, sizeof(id) * count);
 	enc->depth = depth;
@@ -1854,6 +1868,7 @@ int mc_render_begin(Enc *enc, int count, id<MTLTexture> const *colors, const flo
 		return 2;
 	}
 	endRender(enc);
+	clearlog("classic", count, colors, clears, depth);
 	enc->colorCount = count;
 	memcpy(enc->colors, colors, sizeof(id) * count);
 	enc->depth = depth;
