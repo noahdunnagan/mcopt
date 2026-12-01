@@ -53,6 +53,10 @@ typedef struct {
 	id<MTL4CommandAllocator> alloc[M4_SLOTS];
 	id<MTLResidencySet> residency;
 	id<MTLBuffer> bytes[M4_SLOTS];  // staging for mc_r_bytes: setVertexBytes has no MTL4 equivalent
+	// A slot's allocator is only safe to reset once the command buffer that last used it finished on the GPU; the group
+	// leaves in that commit's feedback (which Metal calls after completion). Without this, a slot reused while its
+	// command buffer is still executing loses that frame's draws (measured: the last frame's colour never landed).
+	dispatch_group_t slotGroup[M4_SLOTS];
 	id<MTLBuffer> resident[1024];   // resources already added to the residency set (by pointer)
 	int residentCount;
 	int slot;

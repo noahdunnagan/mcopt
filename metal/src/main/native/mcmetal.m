@@ -172,6 +172,7 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 			for (int i = 0; i < M4_SLOTS; i++) {
 				m->alloc[i] = [device newCommandAllocator];
 				m->bytes[i] = [device newBufferWithLength:2u << 20 options:MTLResourceStorageModeShared];
+				m->slotGroup[i] = dispatch_group_create();
 			}
 			MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor new] autorelease];
 			rd.initialCapacity = 256;
@@ -614,9 +615,20 @@ static void *m4bytes(Enc *enc, int length);  // (defined below)
 static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 	if (enc->cb4) return enc->cb4;
 	Metal4Frame *m = &enc->ctx->m4;
-	enc->m4slot = m->slot;
-	m->slot = (m->slot + 1) % M4_SLOTS;
-	[m->alloc[enc->m4slot] reset];  // MTL4CommandAllocator's contract: usable again once its command buffer ended
+	// Pick a slot whose previous command buffer finished (feedback fired). At 900 fps the GPU can be more than M4_SLOTS
+	// frames behind; resetting a busy slot's allocator corrupts its command stream and that frame's draws vanish.
+	int slot = -1;
+	for (int t = 0; t < M4_SLOTS; t++) {
+		int candidate = (m->slot + t) % M4_SLOTS;
+		if (dispatch_group_wait(m->slotGroup[candidate], DISPATCH_TIME_NOW) == 0) { slot = candidate; break; }
+	}
+	if (slot < 0) {  // every slot is in flight (pathological): wait for the oldest one
+		slot = m->slot;
+		dispatch_group_wait(m->slotGroup[slot], DISPATCH_TIME_FOREVER);
+	}
+	m->slot = (slot + 1) % M4_SLOTS;
+	enc->m4slot = slot;
+	[m->alloc[slot] reset];
 	enc->cb4 = [enc->ctx->device newCommandBuffer];
 	m4Frames++;
 	[enc->cb4 beginCommandBufferWithAllocator:m->alloc[enc->m4slot]];
@@ -1277,8 +1289,11 @@ void *mc_enc_commit(Enc *enc) {
 		id<MTLTexture> src = enc->presentSrc;
 		enc->presentDrawable = nil;
 		enc->presentSrc = nil;
+		dispatch_group_enter(m->slotGroup[enc->m4slot]);
+		int commitSlot = enc->m4slot;
 		MTL4CommitOptions *opts = [MTL4CommitOptions new];
 		[opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+			dispatch_group_leave(m->slotGroup[commitSlot]);
 			m4Feedbacks++;
 			m4probeReport();
 			m4stats();

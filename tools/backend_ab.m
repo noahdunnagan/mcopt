@@ -1,11 +1,11 @@
-// tools/backend_ab.m — pixel-parity test of the backend's own API (no Minecraft): render one full-screen triangle
-// with a uniform colour into a 64x64 RGBA8 target, read it back and print the centre pixel + a checksum.
+// tools/backend_ab.m — pixel-parity test of the backend's own API (no Minecraft). Each case renders into a 64x64 RGBA8
+// target, reads it back and prints the centre pixel + checksum. tools/backend_ab.sh runs both paths and compares.
 //
-//   backend_ab classic   -> classic in-frame path
-//   backend_ab m4        -> Metal 4 frame path (-Dmcopt.metal4.frame)
-//
-// The driver (tools/backend_ab.sh) runs both and compares the output: identical pixels mean the Metal 4 encoders/
-// argument tables/bindings produce the same result as the classic path for this primitive set.
+//   A  uniform buffer + draw
+//   B  vertex buffer with a vertex descriptor (layout 27, stride 12, float3 — what the world meshes use)
+//   C  texture binding + texture.read() (mc_r_texture through the argument table)
+//   D  indexed draw (mc_r_index + mc_r_draw_indexed)
+//   E  indirect indexed draw (the terrain path: mc_r_draw_indexed_indirect)
 #import "mcmetal.h"
 #import <Foundation/Foundation.h>
 #import <stdio.h>
@@ -25,71 +25,243 @@ extern int mc_render_begin(Enc *enc, int count, id<MTLTexture> const *colors, co
 extern void mc_r_pipeline(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLDepthStencilState> depth, int cull, int wireframe,
 	float biasConstant, float biasSlope, int primitive);
 extern void mc_r_buffer(Enc *enc, int index, id<MTLBuffer> buffer, uint64_t offset);
+extern void mc_r_vertex_buffer(Enc *enc, int index, id<MTLBuffer> buffer, uint64_t offset);
+extern void mc_r_texture(Enc *enc, int index, id<MTLTexture> texture, id<MTLSamplerState> sampler);
+extern void mc_r_index(Enc *enc, id<MTLBuffer> buffer, int intIndices);
 extern void mc_r_draw(Enc *enc, int vertexCount, int instances, int firstVertex, int firstInstance);
+extern void mc_r_draw_indexed(Enc *enc, int indexCount, int instances, int firstIndex, int baseVertex, int firstInstance);
+extern void mc_r_draw_indexed_indirect(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, int drawCount);
 extern void *mc_enc_commit(Enc *enc);
 extern void mc_cmd_wait(void *h);
 extern void mc_release(id obj);
 extern void mc_blit_texture_to_buffer(Enc *enc, id<MTLTexture> src, int mip, int x, int y, int w, int h,
 	id<MTLBuffer> dst, uint64_t offset, int bytesPerRow);
+extern void mc_blit_buffer_to_texture(Enc *enc, id<MTLBuffer> src, uint64_t offset, int bytesPerRow, int bytesPerImage,
+	id<MTLTexture> dst, int slice, int mip, int x, int y, int w, int h);
+extern id<MTLDepthStencilState> mc_depth_state_new(Ctx *ctx, int compare, int write);
 
 static const char *kMSL =
 	"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
-	"struct VOut { float4 pos [[position]]; };\n"
-	"vertex VOut vs_main(uint vid [[vertex_id]]) {\n"
+	"struct VOut { float4 pos [[position]]; float2 uv; };\n"
+	"vertex VOut vs_screen(uint vid [[vertex_id]]) {\n"
 	"    float2 p = float2(vid == 1 ? 3.0 : -1.0, vid == 2 ? 3.0 : -1.0);\n"
-	"    VOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+	"    VOut o; o.pos = float4(p, 0.0, 1.0); o.uv = (p + 1.0) * 0.5; return o;\n"
+	"}\n"
+	"vertex VOut vs_vbuf(const device float3 *pos [[buffer(27)]], uint vid [[vertex_id]]) {\n"
+	"    VOut o; o.pos = float4(pos[vid], 1.0); o.uv = pos[vid].xy * 0.5 + 0.5; return o;\n"
 	"}\n"
 	"struct Col { float4 c; };\n"
-	"fragment float4 fs_main(constant Col &col [[buffer(0)]]) { return col.c; }\n";
+	"fragment float4 fs_uniform(constant Col &col [[buffer(0)]]) { return col.c; }\n"
+	"fragment float4 fs_const() { return float4(0.2, 0.4, 0.6, 1.0); }\n"
+	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(0, 0)); }\n";
+
+static Ctx *ctx;
+static id<MTLTexture> tex;
+static id<MTLLibrary> lib;
+
+static Enc *frame(float r, float g, float b) {
+	Enc *enc = mc_enc_new(ctx);
+	float clears[] = {1, r, g, b, 1};
+	mc_render_begin(enc, 1, &tex, clears, nil, 0, 1, 64, 64);
+	return enc;
+}
+
+static void finish(Enc *enc, const char *name) {
+	void *d = mc_enc_commit(enc);
+	mc_cmd_wait(d);
+	mc_release(d);
+	id<MTLBuffer> rb = mc_buffer_new(ctx, 64 * 64 * 4);
+	Enc *e2 = mc_enc_new(ctx);
+	mc_blit_texture_to_buffer(e2, tex, 0, 0, 0, 64, 64, rb, 0, 64 * 4);
+	void *d2 = mc_enc_commit(e2);
+	mc_cmd_wait(d2);
+	mc_release(d2);
+	const unsigned char *p = (const unsigned char *) mc_buffer_contents(rb);
+	unsigned long sum = 0;
+	for (int i = 0; i < 64 * 64 * 4; i++) sum = sum * 131 + p[i];
+	int cx = (32 * 64 + 32) * 4;
+	printf("%s: centre %d %d %d corner %d %d %d sum %lu\n", name, p[cx], p[cx + 1], p[cx + 2], p[0], p[1], p[2], sum);
+}
+
+static int colorDesc[] = {
+	0, 0,
+	1, 70, 15,
+	0, 0, 0, 0, 0, 0, 0,
+	0, 2,
+};
+static int vbufDesc[] = {
+	1, 27, 12, 0,
+	1, 0, 27, 0, 30,
+	1, 70, 15,
+	0, 0, 0, 0, 0, 0, 0,
+	0, 2,
+};
 
 int main(int argc, char **argv) {
 	const char *mode = argc > 1 ? argv[1] : "classic";
 	@autoreleasepool {
 		if (!strcmp(mode, "m4")) mc_metal4_frame_on();
 		char err[4096] = {0};
-		Ctx *ctx = mc_create(NULL, 0, err, sizeof err);
-		if (!ctx) { fprintf(stderr, "backend_ab: mc_create failed: %s\n", err); return 2; }
-		Enc *enc = mc_enc_new(ctx);
-		id<MTLTexture> tex = mc_texture_new(ctx, 70 /*RGBA8Unorm*/, 64, 64, 1, 1, 5 /*ShaderRead|RenderTarget*/, 0);
-		id<MTLLibrary> lib = mc_library_new(ctx, kMSL, err, sizeof err);
+		ctx = mc_create(NULL, 0, err, sizeof err);
+		if (!ctx) { fprintf(stderr, "backend_ab: mc_create: %s\n", err); return 2; }
+		tex = mc_texture_new(ctx, 70, 64, 64, 1, 1, 5, 0);
+		lib = mc_library_new(ctx, kMSL, err, sizeof err);
 		if (!lib) { fprintf(stderr, "backend_ab: shader: %s\n", err); return 2; }
-		int desc[] = {
-			0,            // vertex buffer layouts
-			0,            // vertex attributes
-			1,            // colour attachments
-			70, 15,       // pixel format, write mask (all)
-			0, 0, 0, 0, 0, 0, 0,  // no blending
-			0,            // depth format
-			2,            // input topology: triangle
-		};
-		id<MTLRenderPipelineState> pso = mc_pipeline_new(ctx, lib, "vs_main", lib, "fs_main", desc, err, sizeof err);
-		if (!pso) { fprintf(stderr, "backend_ab: pipeline: %s\n", err); return 2; }
-		id<MTLBuffer> col = mc_buffer_new(ctx, 16);
-		float *c = (float *) mc_buffer_contents(col);
-		c[0] = 0.25f; c[1] = 0.5f; c[2] = 0.75f; c[3] = 1;
-		id<MTLBuffer> read = mc_buffer_new(ctx, 64 * 64 * 4);
-		float clears[] = {1, 0.05f, 0.1f, 0.2f, 1};  // mode 1 = clear
-		int r = mc_render_begin(enc, 1, &tex, clears, nil, 0, 1, 64, 64);
-		mc_r_pipeline(enc, pso, nil, 0, 0, 0, 0, 3 /*MTLPrimitiveTypeTriangle*/);
-		mc_r_buffer(enc, 0, col, 0);
-		mc_r_draw(enc, 3, 1, 0, 0);
-		id<MTLTexture> dst = tex;
-		(void) r;
-		void *done = mc_enc_commit(enc);
-		mc_cmd_wait(done);
-		mc_release(done);
-		// readback on a fresh encoder
-		Enc *enc2 = mc_enc_new(ctx);
-		mc_blit_texture_to_buffer(enc2, dst, 0, 0, 0, 64, 64, read, 0, 64 * 4);
-		void *done2 = mc_enc_commit(enc2);
-		mc_cmd_wait(done2);
-		mc_release(done2);
-		const unsigned char *p = (const unsigned char *) mc_buffer_contents(read);
-		unsigned long sum = 0;
-		for (int i = 0; i < 64 * 64 * 4; i++) sum = sum * 131 + p[i];
-		int cx = (32 * 64 + 32) * 4;
-		printf("%s: centre %d %d %d  corner %d %d %d  sum %lu\n", mode, p[cx], p[cx + 1], p[cx + 2], p[0], p[1], p[2], sum);
+		id<MTLRenderPipelineState> pUniform = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_uniform", colorDesc, err, sizeof err);
+		id<MTLRenderPipelineState> pConst = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_const", colorDesc, err, sizeof err);
+		id<MTLRenderPipelineState> pVbuf = mc_pipeline_new(ctx, lib, "vs_vbuf", lib, "fs_const", vbufDesc, err, sizeof err);
+		id<MTLRenderPipelineState> pTex = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex", colorDesc, err, sizeof err);
+		if (!pUniform || !pConst || !pVbuf || !pTex) { fprintf(stderr, "backend_ab: pipeline: %s\n", err); return 2; }
+		(void) pConst;
+
+		{
+			Enc *enc = frame(0.05f, 0.1f, 0.2f);
+			id<MTLBuffer> col = mc_buffer_new(ctx, 16);
+			float *c = (float *) mc_buffer_contents(col);
+			c[0] = 0.25f; c[1] = 0.5f; c[2] = 0.75f; c[3] = 1;
+			mc_r_pipeline(enc, pUniform, nil, 0, 0, 0, 0, 3);
+			mc_r_buffer(enc, 0, col, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "A-uniform");
+		}
+		{
+			Enc *enc = frame(0.9f, 0.1f, 0.1f);
+			id<MTLBuffer> vb = mc_buffer_new(ctx, 3 * 12);
+			float *v = (float *) mc_buffer_contents(vb);
+			float pos[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0};
+			memcpy(v, pos, sizeof pos);
+			mc_r_pipeline(enc, pVbuf, nil, 0, 0, 0, 0, 3);
+			mc_r_vertex_buffer(enc, 27, vb, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "B-vbuf");
+		}
+		{
+			id<MTLTexture> src = mc_texture_new(ctx, 70, 1, 1, 1, 1, 1, 0);
+			id<MTLBuffer> px = mc_buffer_new(ctx, 4);
+			unsigned char *q = (unsigned char *) mc_buffer_contents(px);
+			q[0] = 20; q[1] = 200; q[2] = 90; q[3] = 255;
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, px, 0, 4, 4, src, 0, 0, 0, 0, 1, 1);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			Enc *enc = frame(0.1f, 0.9f, 0.1f);
+			mc_r_pipeline(enc, pTex, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, src, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "C-texture");
+		}
+		{
+			Enc *enc = frame(0.1f, 0.1f, 0.9f);
+			id<MTLBuffer> vb = mc_buffer_new(ctx, 3 * 12);
+			float *v = (float *) mc_buffer_contents(vb);
+			float pos[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0};
+			memcpy(v, pos, sizeof pos);
+			id<MTLBuffer> ib = mc_buffer_new(ctx, 3 * 2);
+			unsigned short *idx = (unsigned short *) mc_buffer_contents(ib);
+			idx[0] = 0; idx[1] = 1; idx[2] = 2;
+			mc_r_pipeline(enc, pVbuf, nil, 0, 0, 0, 0, 3);
+			mc_r_vertex_buffer(enc, 27, vb, 0);
+			mc_r_index(enc, ib, 0);
+			mc_r_draw_indexed(enc, 3, 1, 0, 0, 0);
+			finish(enc, "D-indexed");
+		}
+		// F: two draws in ONE pass with different uniforms: the second must win (argument-table snapshot per draw)
+		{
+			Enc *enc = frame(0.0f, 0.0f, 0.0f);
+			id<MTLBuffer> colA = mc_buffer_new(ctx, 16);
+			float *a = (float *) mc_buffer_contents(colA);
+			a[0] = 1; a[1] = 0; a[2] = 0; a[3] = 1;
+			id<MTLBuffer> colB = mc_buffer_new(ctx, 16);
+			float *b = (float *) mc_buffer_contents(colB);
+			b[0] = 0; b[1] = 1; b[2] = 0; b[3] = 1;
+			mc_r_pipeline(enc, pUniform, nil, 0, 0, 0, 0, 3);
+			mc_r_buffer(enc, 0, colA, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			mc_r_buffer(enc, 0, colB, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "F-two-draws");
+		}
+		// G: pass -> blit -> pass in ONE frame (texture uploads interleaved with render passes)
+		{
+			Enc *enc = mc_enc_new(ctx);
+			float clears[] = {1, 0, 0, 0, 1};
+			id<MTLBuffer> colA = mc_buffer_new(ctx, 16);
+			float *a = (float *) mc_buffer_contents(colA);
+			a[0] = 1; a[1] = 0; a[2] = 0; a[3] = 1;
+			id<MTLBuffer> colB = mc_buffer_new(ctx, 16);
+			float *b = (float *) mc_buffer_contents(colB);
+			b[0] = 0; b[1] = 0; b[2] = 1; b[3] = 1;
+			mc_render_begin(enc, 1, &tex, clears, nil, 0, 1, 64, 64);
+			mc_r_pipeline(enc, pUniform, nil, 0, 0, 0, 0, 3);
+			mc_r_buffer(enc, 0, colA, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			id<MTLBuffer> px = mc_buffer_new(ctx, 4);
+			unsigned char *q = (unsigned char *) mc_buffer_contents(px);
+			q[0] = 1; q[1] = 2; q[2] = 3; q[3] = 255;
+			id<MTLTexture> small = mc_texture_new(ctx, 70, 1, 1, 1, 1, 1, 0);
+			mc_blit_buffer_to_texture(enc, px, 0, 4, 4, small, 0, 0, 0, 0, 1, 1);
+			mc_render_begin(enc, 1, &tex, clears, nil, 0, 1, 64, 64);
+			mc_r_pipeline(enc, pUniform, nil, 0, 0, 0, 0, 3);
+			mc_r_buffer(enc, 0, colB, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "G-pass-blit-pass");
+		}
+		// H: depth attachment + depth state
+		{
+			Enc *enc = mc_enc_new(ctx);
+			id<MTLTexture> depth = mc_texture_new(ctx, 252 /*Depth32Float*/, 64, 64, 1, 1, 4 /*RenderTarget*/, 0);
+			float clears[] = {1, 0.2f, 0.2f, 0.2f, 1};
+			id<MTLBuffer> c = mc_buffer_new(ctx, 16);
+			float *p = (float *) mc_buffer_contents(c);
+			p[0] = 0.9f; p[1] = 0.3f; p[2] = 0.1f; p[3] = 1;
+			mc_render_begin(enc, 1, &tex, clears, depth, 1, 1.0f, 64, 64);
+			id<MTLDepthStencilState> ds = mc_depth_state_new(ctx, 7 /*always*/, 1);
+			mc_r_pipeline(enc, pConst, ds, 0, 0, 0, 0, 3);
+			mc_r_buffer(enc, 0, c, 0);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "H-depth");
+		}
+		// I: 8 frames committed without waiting (multiple frames in flight, like the game), then wait and read back.
+		// If the Metal 4 allocator slot is reset while its command buffer is still executing, the last frame's draws
+		// silently disappear.
+		{
+			int INF = argc > 2 ? atoi(argv[2]) : 8;
+			if (INF > 16) INF = 16;
+			void *dones[16];
+			for (int i = 0; i < INF; i++) {
+				Enc *enc = mc_enc_new(ctx);
+				float clears[] = {1, 0, 0, 0, 1};
+				mc_render_begin(enc, 1, &tex, clears, nil, 0, 1, 64, 64);
+				id<MTLBuffer> col = mc_buffer_new(ctx, 16);
+				float *c = (float *) mc_buffer_contents(col);
+				c[0] = (float) (i + 1) / (INF + 1); c[1] = 0.2f; c[2] = 0.4f; c[3] = 1;
+				mc_r_pipeline(enc, pUniform, nil, 0, 0, 0, 0, 3);
+				mc_r_buffer(enc, 0, col, 0);
+				mc_r_draw(enc, 3, 1, 0, 0);
+				dones[i] = mc_enc_commit(enc);
+			}
+			for (int i = 0; i < INF; i++) { mc_cmd_wait(dones[i]); mc_release(dones[i]); }
+			printf("INF=%d expected red %d\n", INF, (int) (255.0 * INF / (INF + 1)));
+			finish(mc_enc_new(ctx), "I-in-flight");
+		}
+		{
+			Enc *enc = frame(0.9f, 0.9f, 0.1f);
+			id<MTLBuffer> vb = mc_buffer_new(ctx, 3 * 12);
+			float *v = (float *) mc_buffer_contents(vb);
+			float pos[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0};
+			memcpy(v, pos, sizeof pos);
+			id<MTLBuffer> ib = mc_buffer_new(ctx, 3 * 2);
+			unsigned short *idx = (unsigned short *) mc_buffer_contents(ib);
+			idx[0] = 0; idx[1] = 1; idx[2] = 2;
+			id<MTLBuffer> args = mc_buffer_new(ctx, 20);
+			unsigned int *a = (unsigned int *) mc_buffer_contents(args);
+			a[0] = 3; a[1] = 1; a[2] = 0; a[3] = 0; a[4] = 0;
+			mc_r_pipeline(enc, pVbuf, nil, 0, 0, 0, 0, 3);
+			mc_r_vertex_buffer(enc, 27, vb, 0);
+			mc_r_index(enc, ib, 0);
+			mc_r_draw_indexed_indirect(enc, args, 0, 1);
+			finish(enc, "E-indirect");
+		}
 	}
 	return 0;
 }
