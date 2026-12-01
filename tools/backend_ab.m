@@ -15,6 +15,7 @@ extern void mc_metal4_frame_on(void);
 extern Ctx *mc_create(char *name, int nameCap, char *err, int errCap);
 extern Enc *mc_enc_new(Ctx *ctx);
 extern id<MTLTexture> mc_texture_new(Ctx *ctx, int format, int width, int height, int layers, int mips, int usage, int cube);
+extern id<MTLTexture> mc_texture_view(id<MTLTexture> texture, int baseMip, int mips);
 extern id<MTLLibrary> mc_library_new(Ctx *ctx, const char *source, char *err, int errCap);
 extern id<MTLRenderPipelineState> mc_pipeline_new(Ctx *ctx, id<MTLLibrary> vlib, const char *vname, id<MTLLibrary> flib,
 	const char *fname, const int *desc, char *err, int errCap);
@@ -55,7 +56,13 @@ static const char *kMSL =
 	"fragment float4 fs_uniform(constant Col &col [[buffer(0)]]) { return col.c; }\n"
 	"fragment float4 fs_const() { return float4(0.2, 0.4, 0.6, 1.0); }\n"
 	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(0, 0)); }\n"
-	"fragment float4 fs_tex_uv(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(in.uv * 64.0)); }\n";
+	"fragment float4 fs_tex_uv(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(in.uv * 64.0)); }\n"
+	"struct VIn { float3 pos [[attribute(0)]]; uchar4 col [[attribute(1)]]; float2 uv [[attribute(2)]]; };\n"
+	"vertex VOut vs_multi(VIn in [[stage_in]]) { VOut o; o.pos = float4(in.pos, 1.0); o.uv = in.uv; return o; }\n"
+	"fragment float4 fs_multi(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+	"    float4 t = tex.read(uint2(min(in.uv * 64.0, 63.0)));\n"
+	"    return float4(t.rgb, 1.0);\n"
+	"}\n";
 
 static Ctx *ctx;
 static id<MTLTexture> tex;
@@ -114,6 +121,16 @@ int main(int argc, char **argv) {
 		id<MTLRenderPipelineState> pVbuf = mc_pipeline_new(ctx, lib, "vs_vbuf", lib, "fs_const", vbufDesc, err, sizeof err);
 		id<MTLRenderPipelineState> pTex = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex", colorDesc, err, sizeof err);
 		id<MTLRenderPipelineState> pTexUv = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex_uv", colorDesc, err, sizeof err);
+		int multiDesc[] = {
+			1, 27, 24, 0,        // interleaved: one layout, stride 24
+			3, 0, 27, 0, 30,     // attribute 0: float3 position at offset 0
+			1, 27, 12, 3,        // attribute 1: uchar4 colour at offset 12
+			2, 27, 16, 29,       // attribute 2: float2 uv at offset 16
+			1, 70, 15,
+			0, 0, 0, 0, 0, 0, 0,
+			0, 2,
+		};
+		id<MTLRenderPipelineState> pMulti = mc_pipeline_new(ctx, lib, "vs_multi", lib, "fs_multi", multiDesc, err, sizeof err);
 		if (!pUniform || !pConst || !pVbuf || !pTex) { fprintf(stderr, "backend_ab: pipeline: %s\n", err); return 2; }
 		(void) pConst;
 
@@ -185,6 +202,123 @@ int main(int argc, char **argv) {
 			mc_r_texture(enc, 0, atlas, nil);
 			mc_r_draw(enc, 3, 1, 0, 0);
 			finish(enc, "J-upload-64x64");
+		}
+		// K: interleaved vertices (float3 position + uchar4 colour + float2 uv, stride 24) sampling a texture by UV —
+		// the block-atlas vertex layout.
+		{
+			id<MTLTexture> atlas = mc_texture_new(ctx, 70, 64, 64, 1, 1, 1, 0);
+			id<MTLBuffer> px = mc_buffer_new(ctx, 64 * 64 * 4);
+			unsigned char *q = (unsigned char *) mc_buffer_contents(px);
+			for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+				unsigned char *c = q + (y * 64 + x) * 4;
+				c[0] = (unsigned char) (x * 4); c[1] = (unsigned char) (y * 4); c[2] = 200; c[3] = 255;
+			}
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, px, 0, 256, 64 * 256, atlas, 0, 0, 0, 0, 64, 64);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			Enc *enc = frame(0.3f, 0.6f, 0.9f);
+			id<MTLBuffer> vb = mc_buffer_new(ctx, 3 * 24);
+			unsigned char *v = (unsigned char *) mc_buffer_contents(vb);
+			float corners[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+			float uvs[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+			for (int i = 0; i < 3; i++) {
+				unsigned char *s = v + i * 24;
+				float pos[3] = {corners[i][0], corners[i][1], 0};
+				memcpy(s, pos, 12);
+				s[12] = (unsigned char) (i * 80 + 10); s[13] = 128; s[14] = 60; s[15] = 255;
+				float uv[2] = {uvs[i][0], uvs[i][1]};
+				memcpy(s + 16, uv, 8);
+			}
+			mc_r_pipeline(enc, pMulti, nil, 0, 0, 0, 0, 3);
+			mc_r_vertex_buffer(enc, 27, vb, 0);
+			mc_r_texture(enc, 0, atlas, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "K-interleaved");
+		}
+		// L: a mip view of the atlas bound through mc_r_texture (the game samples the block atlas through views).
+		{
+			id<MTLTexture> atlas = mc_texture_new(ctx, 70, 64, 64, 1, 1, 1, 0);
+			id<MTLBuffer> px = mc_buffer_new(ctx, 64 * 64 * 4);
+			unsigned char *q = (unsigned char *) mc_buffer_contents(px);
+			for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+				unsigned char *c = q + (y * 64 + x) * 4;
+				c[0] = (unsigned char) (x * 4); c[1] = (unsigned char) (y * 4); c[2] = 100; c[3] = 255;
+			}
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, px, 0, 256, 64 * 256, atlas, 0, 0, 0, 0, 64, 64);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			id<MTLTexture> view = mc_texture_view(atlas, 0, 1);
+			Enc *enc = frame(0.2f, 0.2f, 0.2f);
+			mc_r_pipeline(enc, pTexUv, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, view ? view : atlas, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "L-view");
+		}
+		// M: a mipmapped texture, uploads to mip 0 and mip 1, then a view of mip 1 sampled directly (the block atlas
+		// path: mips are uploaded separately and the atlas is read through views).
+		{
+			id<MTLTexture> mipTex = mc_texture_new(ctx, 70, 64, 64, 1, 4, 5, 0);
+			id<MTLBuffer> p0 = mc_buffer_new(ctx, 64 * 64 * 4);
+			unsigned char *a = (unsigned char *) mc_buffer_contents(p0);
+			for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+				unsigned char *c = a + (y * 64 + x) * 4;
+				c[0] = (unsigned char) (x * 4); c[1] = 0; c[2] = 0; c[3] = 255;
+			}
+			id<MTLBuffer> p1 = mc_buffer_new(ctx, 32 * 32 * 4);
+			unsigned char *b = (unsigned char *) mc_buffer_contents(p1);
+			for (int i = 0; i < 32 * 32; i++) { b[i * 4] = 7; b[i * 4 + 1] = 240; b[i * 4 + 2] = 33; b[i * 4 + 3] = 255; }
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, p0, 0, 256, 64 * 256, mipTex, 0, 0, 0, 0, 64, 64);
+			mc_blit_buffer_to_texture(e0, p1, 0, 128, 32 * 128, mipTex, 0, 1, 0, 0, 32, 32);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			id<MTLTexture> mip1 = mc_texture_view(mipTex, 1, 1);
+			Enc *enc = frame(0, 0, 0);
+			mc_r_pipeline(enc, pTex, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, mip1 ? mip1 : mipTex, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "M-mip1-view");
+		}
+		// O: a small sprite upload (16x16, bytesPerRow 64) from an offset inside a staging arena, then sample it —
+		// exactly how MetalEncoder.writeToTexture uploads block sprites.
+		{
+			id<MTLTexture> sprite = mc_texture_new(ctx, 70, 16, 16, 1, 1, 1, 0);
+			id<MTLBuffer> arena = mc_buffer_new(ctx, 4096);
+			unsigned char *a = (unsigned char *) mc_buffer_contents(arena);
+			for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+				unsigned char *c = a + 128 + (y * 64 + x) * 4;
+				c[0] = 11; c[1] = 222; c[2] = 77; c[3] = 255;
+			}
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, arena, 128, 64, 64 * 16, sprite, 0, 0, 0, 0, 16, 16);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			Enc *enc = frame(0, 0, 0);
+			mc_r_pipeline(enc, pTex, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, sprite, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "O-sprite16");
+		}
+		// P: two draws in ONE pass with DIFFERENT textures bound to the same slot (the 26.3 terrain binds one sprite
+		// texture per draw). The second draw must sample the second texture.
+		{
+			id<MTLTexture> tA = mc_texture_new(ctx, 70, 1, 1, 1, 1, 1, 0);
+			id<MTLTexture> tB = mc_texture_new(ctx, 70, 1, 1, 1, 1, 1, 0);
+			id<MTLBuffer> pA = mc_buffer_new(ctx, 4);
+			unsigned char *a = (unsigned char *) mc_buffer_contents(pA);
+			a[0] = 250; a[1] = 10; a[2] = 10; a[3] = 255;
+			id<MTLBuffer> pB = mc_buffer_new(ctx, 4);
+			unsigned char *b = (unsigned char *) mc_buffer_contents(pB);
+			b[0] = 10; b[1] = 10; b[2] = 250; b[3] = 255;
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, pA, 0, 4, 4, tA, 0, 0, 0, 0, 1, 1);
+			mc_blit_buffer_to_texture(e0, pB, 0, 4, 4, tB, 0, 0, 0, 0, 1, 1);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			Enc *enc = frame(0, 0, 0);
+			mc_r_pipeline(enc, pTex, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, tA, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			mc_r_texture(enc, 0, tB, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "P-two-textures");
 		}
 		// F: two draws in ONE pass with different uniforms: the second must win (argument-table snapshot per draw)
 		{

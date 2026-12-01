@@ -2298,6 +2298,18 @@ void mc_r_texture(Enc *enc, int index, id<MTLTexture> texture, id<MTLSamplerStat
 	if (enc->ctx->m4.enabled) {
 		m4resident(enc, texture);
 		if (index > m4MaxTex) { m4MaxTex = index; if (m4Log) fprintf(stderr, "mcopt-metal4: texture bind index %d (table max 31)\n", index); }
+		if (getenv("MCOPT_METAL4_TEXLOG")) {
+			static id seen[32];
+			static int seenCount;
+			int known = 0;
+			for (int i = 0; i < seenCount; i++) if (seen[i] == texture) { known = 1; break; }
+			if (!known && seenCount < 32) {
+				seen[seenCount++] = texture;
+				fprintf(stderr, "mcopt-texlog: bind index %d %lux%lu fmt %lu mips %lu layers %lu\n", index,
+					(unsigned long) texture.width, (unsigned long) texture.height, (unsigned long) texture.pixelFormat,
+					(unsigned long) texture.mipmapLevelCount, (unsigned long) texture.arrayLength);
+			}
+		}
 		if (getenv("MCOPT_METAL4_DUMPTEX") && texture.width * texture.height >= 64 * 64) {
 			int known = 0;
 			for (int i = 0; i < m4DumpCount && i < 4; i++) if (m4DumpTex[i] == texture) known = 1;
