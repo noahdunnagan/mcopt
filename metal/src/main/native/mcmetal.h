@@ -42,10 +42,29 @@ typedef struct {
 }
 @end
 
+// The whole backend frame on Metal 4 (-Dmcopt.metal4.frame=true): one MTL4CommandBuffer per frame with MTL4 render
+// encoders (argument tables), blits on a MTL4ComputeCommandEncoder, the present pass in the same command buffer and the
+// frame's completion from the commit feedback. The renderer proprio is not ported yet, so this mode runs the vanilla
+// renderer (Profile forces mcopt.own/lod off). Rotating slots: a copy still being executed must not have its allocator
+// reset or its byte staging rewritten.
+#define M4_SLOTS 4
+typedef struct {
+	id<MTL4CommandQueue> queue;
+	id<MTL4CommandAllocator> alloc[M4_SLOTS];
+	id<MTLResidencySet> residency;
+	id<MTLBuffer> bytes[M4_SLOTS];  // staging for mc_r_bytes: setVertexBytes has no MTL4 equivalent
+	uint64_t bytesOffset;
+	id<MTLBuffer> resident[1024];   // resources already added to the residency set (by pointer)
+	int residentCount;
+	int slot;
+	int enabled;
+} Metal4Frame;
+
 typedef struct {
 	id<MTLDevice> device;
 	id<MTLCommandQueue> queue;
 	Present4 present4;
+	Metal4Frame m4;
 	id<MTLLibrary> builtins;
 	id<MTLRenderPipelineState> present;  // flips the frame into the drawable (same row order as GL/Vulkan)
 	id<MTLSamplerState> presentSampler;
@@ -110,6 +129,13 @@ typedef struct {
 	id<MTLTexture> presentSrc;
 	double presentEncodedAt;
 	int presentPending;
+	// Metal 4 frame path (-Dmcopt.metal4.frame): the frame's own command buffer and its open encoders, plus the two
+	// argument tables (vertex and fragment, separate because the two stages would otherwise share binding indexes).
+	id<MTL4CommandBuffer> cb4;
+	id<MTL4RenderCommandEncoder> r4;
+	id<MTL4ComputeCommandEncoder> blit4;
+	id<MTL4ArgumentTable> vt4, ft4;
+	int m4slot;
 } Enc;
 
 id<MTLCommandBuffer> mc_pre(Enc *enc);

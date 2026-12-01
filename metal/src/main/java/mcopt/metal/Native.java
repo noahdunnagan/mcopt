@@ -30,6 +30,7 @@ final class Native {
 	private static final MethodHandle METAL4 = fn("mc_metal4", true, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle METAL4_OFF = fn("mc_metal4_off", false, null);
 	private static final MethodHandle METAL4_ON = fn("mc_metal4_on", false, null);
+	private static final MethodHandle METAL4_FRAME_ON = fn("mc_metal4_frame_on", false, null);
 	private static final MethodHandle RELEASE = fn("mc_release", false, null, JAVA_LONG);
 	private static final MethodHandle BUFFER_NEW = fn("mc_buffer_new", false, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle BUFFER_PRIVATE = fn("mc_buffer_private", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -156,6 +157,8 @@ final class Native {
 	static void metal4Off() { try { METAL4_OFF.invokeExact(); } catch (Throwable t) { throw rethrow(t); } }
 	/** -Dmcopt.metal4=true: opt into the Metal 4 present path (call before create; the classic in-frame path is the default). */
 	static void metal4On() { try { METAL4_ON.invokeExact(); } catch (Throwable t) { throw rethrow(t); } }
+	/** -Dmcopt.metal4.frame=true: the whole backend frame on Metal 4 (stage 2; the vanilla renderer runs, own/LOD off). */
+	static void metal4FrameOn() { try { METAL4_FRAME_ON.invokeExact(); } catch (Throwable t) { throw rethrow(t); } }
 	static void release(long obj) { try { RELEASE.invokeExact(obj); } catch (Throwable t) { throw rethrow(t); } }
 	static long bufferNew(long ctx, long size) { try { return (long) BUFFER_NEW.invokeExact(ctx, size); } catch (Throwable t) { throw rethrow(t); } }
 	static long bufferPrivate(long ctx, long src, long size) { try { return (long) BUFFER_PRIVATE.invokeExact(ctx, src, size); } catch (Throwable t) { throw rethrow(t); } }

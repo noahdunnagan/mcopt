@@ -38,6 +38,7 @@ public final class Profile {
 		if (applied) return;
 		applied = true;
 		applyFlags();
+		metal4FrameRenderer();
 		distantHorizonsOnOpenGl();
 	}
 
@@ -77,6 +78,17 @@ public final class Profile {
 			System.out.println("[mcopt] profile: can't read " + toml + ": " + e);
 		}
 		return false;
+	}
+
+	/**
+	 * -Dmcopt.metal4.frame=true: the backend's whole frame is on Metal 4, but the renderer proprio and the LOD still encode
+	 * through the classic encoder (they are stage 3 of the port), so this mode runs the vanilla renderer.
+	 */
+	private static void metal4FrameRenderer() {
+		if (!Boolean.getBoolean("mcopt.metal4.frame")) return;
+		System.setProperty("mcopt.own", "false");
+		System.setProperty("mcopt.lod", "false");
+		System.out.println("[mcopt] metal4 frame: vanilla renderer (own/LOD are ported in stage 3)");
 	}
 
 	private static void applyFlags() {
