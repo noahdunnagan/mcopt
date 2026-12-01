@@ -50,6 +50,7 @@ final class MetalDevice implements GpuDeviceBackend {
 	MetalDevice() throws BackendCreationException {
 		// The Metal 4 present path is opt-in (-Dmcopt.metal4=true); the classic in-frame present is the default until the
 		// whole frame is ported to one MTL4 command buffer.
+		mcopt.metal.DebugState.start();  // (diagnosis only, -Dmcopt.debug.screen; after the classpath is up, not from preLaunch)
 		if (Boolean.parseBoolean(System.getProperty("mcopt.metal4.frame", "false"))) Native.metal4FrameOn();  // stage 2: whole frame
 		if (Boolean.parseBoolean(System.getProperty("mcopt.metal4", "false"))) Native.metal4On();
 		else Native.metal4Off();

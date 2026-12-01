@@ -39,7 +39,6 @@ public final class Profile {
 		applied = true;
 		applyFlags();
 		metal4FrameRenderer();
-		mcopt.metal.DebugState.start();
 		distantHorizonsOnOpenGl();
 	}
 

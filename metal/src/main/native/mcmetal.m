@@ -34,7 +34,10 @@ static int m4Log;
 // MCOPT_METAL4_READBACK=1: every N presents, copy a 32x32 centre block of the frame texture into a shared buffer and print
 // its average colour. Tells "the world never reached the frame texture" from "the present pass never wrote the drawable".
 static id<MTLBuffer> m4probeBuf; /* (allocated with the first frame path present) */
+static id<MTLBuffer> m4passBuf;  /* same block, but copied from the last render pass's colour attachment */
+static id<MTLTexture> m4lastPassTarget;
 static int m4probePending;
+static int m4passPending;
 // MCOPT_METAL4_READBACK=2: dump a 512x288 block of the frame texture as PPM (uncompressed; view with any image tool).
 static int m4probeDump(void) { static int on = -1; if (on < 0) { const char *e = getenv("MCOPT_METAL4_READBACK"); on = e ? atoi(e) : 0; } return on >= 2; }
 static void m4probeDumpWrite(void) {
@@ -50,10 +53,23 @@ static void m4probeDumpWrite(void) {
 	}
 	fclose(f);
 }
+static void m4probeWritePPM(id<MTLBuffer> buf, const char *path, int W, int H) {
+	if (!buf) return;
+	const uint8_t *p = buf.contents;
+	FILE *f = fopen(path, "wb");
+	if (!f) return;
+	fprintf(f, "P6\n%d %d\n255\n", W, H);
+	for (int i = 0; i < W * H; i++) { uint8_t rgb[3] = {p[i * 4], p[i * 4 + 1], p[i * 4 + 2]}; fwrite(rgb, 1, 3, f); }
+	fclose(f);
+}
 static void m4probeReport(void) {
+	if (m4passPending && m4passBuf) {
+		m4passPending = 0;
+		if (m4probeDump()) m4probeWritePPM(m4passBuf, "/tmp/m4-pass.ppm", 512, 288);
+	}
 	if (!m4probePending || !m4probeBuf) return;
 	m4probePending = 0;
-	if (m4probeDump()) { m4probeDumpWrite(); return; }
+	if (m4probeDump()) { m4probeWritePPM(m4probeBuf, "/tmp/m4-frame.ppm", 512, 288); return; }
 	const uint8_t *p = m4probeBuf.contents;
 	uint64_t r = 0, g = 0, b = 0;
 	int rmin = 255, rmax = 0, gmin = 255, gmax = 0;
@@ -1777,10 +1793,9 @@ static int m4RenderBegin(Enc *enc, int count, id<MTLTexture> const *colors, cons
 		if (!enc->vt4) m4tables(enc);
 		enc->r4 = [[m4cmd(enc) renderCommandEncoderWithDescriptor:rp] retain];
 		[rp release];
-		// The classic encoder never sets a viewport (Metal defaults it to the render target); the game relies on that, its
-		// width/height arguments are 0 on several passes, and a viewport built from them clips every draw (only the pass
-		// clear survived: the uniform red frames). Mirror the default instead: the first attachment's size.
-		{
+		// The game relies on the classic encoder's default viewport (it never sets one through this backend); its width/height
+		// arguments are 0 on several passes, so fall back to the first attachment's size only when they are unusable.
+		if (width <= 0 || height <= 0) {
 			id<MTLTexture> t0 = nil;
 			for (int i = 0; i < count && !t0; i++) t0 = colors[i];
 			if (!t0) t0 = depth;
@@ -1788,6 +1803,7 @@ static int m4RenderBegin(Enc *enc, int count, id<MTLTexture> const *colors, cons
 		}
 		if (!enc->r4) { fprintf(stderr, "mcopt-metal4: no render encoder for pass %dx%d\n", width, height); return 0; }
 		m4Passes++;
+		if (count > 0 && colors[0]) m4lastPassTarget = colors[0];
 		if (m4Log >= 2) {
 			id<MTLTexture> tc = nil;
 			for (int i = 0; i < count && !tc; i++) tc = colors[i];
@@ -2454,6 +2470,19 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 					[c endEncoding];
 				}
 				m4probePending = 1;
+			}
+			if (m4probeDump() && m4lastPassTarget && (m4Presents % 240) == 0) {
+				int pw = 512, ph = 288;
+				if ((int) m4lastPassTarget.width < pw || (int) m4lastPassTarget.height < ph) { pw = (int) m4lastPassTarget.width & ~1; ph = (int) m4lastPassTarget.height & ~1; }
+				if (!m4passBuf) m4passBuf = [enc->ctx->device newBufferWithLength:512 * 288 * 4 options:MTLResourceStorageModeShared];
+				m4resident(enc, m4passBuf);
+				@autoreleasepool {
+					id<MTL4ComputeCommandEncoder> c = [m4cmd(enc) computeCommandEncoder];
+					[c copyFromTexture:m4lastPassTarget sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger) (m4lastPassTarget.width / 2) - pw / 2, (NSUInteger) (m4lastPassTarget.height / 2) - ph / 2, 0)
+						sourceSize:MTLSizeMake(pw, ph, 1) toBuffer:m4passBuf destinationOffset:0 destinationBytesPerRow:pw * 4 destinationBytesPerImage:pw * 4 * ph];
+					[c endEncoding];
+				}
+				m4passPending = 1;
 			}
 			if (enc->presentDrawable) [enc->presentDrawable release];
 			if (enc->presentSrc) [(id) enc->presentSrc release];

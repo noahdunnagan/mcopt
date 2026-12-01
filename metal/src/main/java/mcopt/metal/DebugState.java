@@ -16,8 +16,9 @@ final class DebugState {
 					Object screen = mc.gui == null ? null : mc.gui.screen();
 					System.out.println("[mcopt-debug] screen=" + (screen == null ? "null" : screen.getClass().getSimpleName())
 						+ " level=" + (mc.level == null ? "null" : "yes")
-						+ " player=" + (mc.player == null ? "null" : mc.player.blockPosition().toString())
-						+ " mainThread=" + (mc.isSameThread()));
+						+ " playerTicks=" + (mc.player == null ? -1 : mc.player.tickCount)
+						+ " gameTime=" + (mc.level == null ? -1 : mc.level.getGameTime())
+						+ " fps=" + mc.getFps());
 				} catch (Throwable t2) {
 					System.out.println("[mcopt-debug] " + t2);
 				}
