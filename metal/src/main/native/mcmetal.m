@@ -609,6 +609,7 @@ void mc_enc_counters(int *out) {
 // renderer (Profile forces mcopt.own/lod off). Slots rotate 4 deep: an allocator being reset or a byte staging buffer
 // being rewritten while its frame is still on the GPU would corrupt command streams (the class of bug the present path hit).
 static void endRender(Enc *enc);  // (defined below)
+static void *m4bytes(Enc *enc, int length);  // (defined below)
 
 static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 	if (enc->cb4) return enc->cb4;
@@ -1771,6 +1772,24 @@ static void clearlog(const char *path, int count, id<MTLTexture> const *colors, 
 	}
 }
 
+// (test draw: the clear pipeline for one colour format, no depth attachment)
+static id<MTLRenderPipelineState> ctxTestPso(Ctx *ctx, MTLPixelFormat fmt) {
+	MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+	pd.vertexFunction = [[ctx->builtins newFunctionWithName:@"clear_vs"] autorelease];
+	pd.fragmentFunction = [[ctx->builtins newFunctionWithName:@"clear_fs"] autorelease];
+	pd.colorAttachments[0].pixelFormat = fmt;
+	return [ctx->device newRenderPipelineStateWithDescriptor:pd error:nil];
+}
+
+static id<MTLRenderPipelineState> ctxTestPsoDepth(Ctx *ctx, MTLPixelFormat fmt, MTLPixelFormat depthFmt) {
+	MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+	pd.vertexFunction = [[ctx->builtins newFunctionWithName:@"clear_vs"] autorelease];
+	pd.fragmentFunction = [[ctx->builtins newFunctionWithName:@"clear_fs"] autorelease];
+	pd.colorAttachments[0].pixelFormat = fmt;
+	pd.depthAttachmentPixelFormat = depthFmt;
+	return [ctx->device newRenderPipelineStateWithDescriptor:pd error:nil];
+}
+
 static void m4tables(Enc *enc) {
 	MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
 	ad.maxBufferBindCount = 31;   // (vanilla's highest binding index + headroom)
@@ -1850,6 +1869,34 @@ static int m4RenderBegin(Enc *enc, int count, id<MTLTexture> const *colors, cons
 		// the drawable then presents uninitialized memory, the magenta/garbage frames).
 		[enc->r4 setScissorRect:(MTLScissorRect) {0, 0, width, height}];
 		[enc->r4 setFrontFacingWinding:MTLWindingClockwise];
+		// MCOPT_METAL4_TESTDRAW=2: a solid blue full-screen triangle right after the clear of every pass with a depth
+		// attachment (the world passes). Blue there proves draws work in depth passes; the game's own draws then fail
+		// specifically (bindings/pipeline), not the encoder.
+		if (depth && count > 0 && enc->colors[0]) {
+			const char *td = getenv("MCOPT_METAL4_TESTDRAW");
+			if (td && td[0] == '2') {
+				static id<MTLRenderPipelineState> testPso2;
+				static MTLPixelFormat tf1, tf2;
+				if (!testPso2 || tf1 != enc->colors[0].pixelFormat || tf2 != depth.pixelFormat) {
+					tf1 = enc->colors[0].pixelFormat; tf2 = depth.pixelFormat;
+					testPso2 = ctxTestPsoDepth(enc->ctx, tf1, tf2);
+				}
+				if (testPso2) {
+					struct { float color[4]; float depth; float pad[3]; } c = {{0, 0, 1, 1}, 0, {0}};
+					void *p = m4bytes(enc, sizeof c);
+					if (p) {
+						memcpy(p, &c, sizeof c);
+						uint64_t addr = enc->ctx->m4.bytes[enc->m4slot].gpuAddress + ((uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents);
+						[enc->vt4 setAddress:addr atIndex:0];
+						[enc->ft4 setAddress:addr atIndex:0];
+					}
+					[enc->r4 setRenderPipelineState:testPso2];
+					[enc->r4 setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+					[enc->r4 setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+					[enc->r4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+			}
+		}
 		enc->tlDepthCleared = depth && clearDepth;
 		enc->tlDepthClearValue = depthValue;
 		enc->tlDepthWritten = 0;
@@ -2560,6 +2607,26 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 			[enc->ft4 setSamplerState:enc->ctx->presentSampler.gpuResourceID atIndex:0];
 			[r setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
 			[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			// MCOPT_METAL4_TESTDRAW=1: a solid blue full-screen triangle *after* the present draw. Blue on screen proves an
+			// MTL4 encoder's draw reaches the drawable; the frame texture (red clear) then proves the game's draws don't.
+			if (getenv("MCOPT_METAL4_TESTDRAW") && !strcmp(getenv("MCOPT_METAL4_TESTDRAW"), "1")) {
+				static id<MTLRenderPipelineState> testPso;
+				if (!testPso) testPso = ctxTestPso(enc->ctx, drawable.texture.pixelFormat);
+				if (testPso) {
+					struct { float color[4]; float depth; float pad[3]; } c = {{0, 0, 1, 1}, 0, {0}};
+					void *p = m4bytes(enc, sizeof c);
+					if (p) {
+						memcpy(p, &c, sizeof c);
+						uint64_t addr = enc->ctx->m4.bytes[enc->m4slot].gpuAddress + ((uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents);
+						[enc->vt4 setAddress:addr atIndex:0];
+						[enc->ft4 setAddress:addr atIndex:0];
+					}
+					[r setRenderPipelineState:testPso];
+					[r setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+					[r setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+					[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+			}
 			[r endEncoding];
 			if (m4probeWanted() && (m4Presents % 240) == 0 && (src.pixelFormat == MTLPixelFormatRGBA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm)) {
 				int pw = m4probeDump() ? 512 : 32, ph = m4probeDump() ? 288 : 32;
