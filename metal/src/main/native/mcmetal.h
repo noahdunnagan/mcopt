@@ -47,7 +47,7 @@ typedef struct {
 // frame's completion from the commit feedback. The renderer proprio is not ported yet, so this mode runs the vanilla
 // renderer (Profile forces mcopt.own/lod off). Rotating slots: a copy still being executed must not have its allocator
 // reset or its byte staging rewritten.
-#define M4_SLOTS 4
+#define M4_SLOTS 16
 typedef struct {
 	id<MTL4CommandQueue> queue;
 	id<MTL4CommandAllocator> alloc[M4_SLOTS];
