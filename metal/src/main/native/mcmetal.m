@@ -30,6 +30,7 @@ static long m4Frames, m4Commits, m4Presents, m4Feedbacks, m4Draws, m4Passes;
 // maximum; a bind past it is silently out of range and the draw then reads garbage).
 static int m4MaxBuf = -1, m4MaxTex = -1;
 static long m4DrawIndexed, m4DrawIndirect, m4DrawMulti;
+static long m4NilPso, m4NilEnc;  // (draws dropped: no pipeline state or no encoder)
 static int m4Log;
 // MCOPT_METAL4_READBACK=1: every N presents, copy a 32x32 centre block of the frame texture into a shared buffer and print
 // its average colour. Tells "the world never reached the frame texture" from "the present pass never wrote the drawable".
@@ -93,8 +94,8 @@ static void m4stats(void) {
 	double now = CFAbsoluteTimeGetCurrent();
 	if (now - last < 1.0) return;
 	last = now;
-	fprintf(stderr, "mcopt-metal4: frames %ld, commits %ld, presents %ld, feedbacks %ld, passes %ld, draws %ld (idx %ld ind %ld), max buf %d tex %d\n",
-		m4Frames, m4Commits, m4Presents, m4Feedbacks, m4Passes, m4Draws, m4DrawIndexed, m4DrawIndirect, m4MaxBuf, m4MaxTex);
+	fprintf(stderr, "mcopt-metal4: frames %ld, commits %ld, presents %ld, feedbacks %ld, passes %ld, draws %ld (idx %ld ind %ld) nilPso %ld nilEnc %ld, max buf %d tex %d\n",
+		m4Frames, m4Commits, m4Presents, m4Feedbacks, m4Passes, m4Draws, m4DrawIndexed, m4DrawIndirect, m4NilPso, m4NilEnc, m4MaxBuf, m4MaxTex);
 }
 void mc_metal4_frame_on(void) { metal4Frame = 1; }
 
@@ -1267,6 +1268,7 @@ void *mc_enc_commit(Enc *enc) {
 			dispatch_group_leave(done->group);  // nothing was recorded this frame
 			return done;
 		}
+		if (m4Log) fprintf(stderr, "mcopt-metal4: commit cb %p (present %d)\n", (void *) cb, enc->presentDrawable ? 1 : 0);
 		[cb endCommandBuffer];
 		Metal4Frame *m = &enc->ctx->m4;
 		id<CAMetalDrawable> d = enc->presentDrawable;
@@ -1803,13 +1805,19 @@ static int m4RenderBegin(Enc *enc, int count, id<MTLTexture> const *colors, cons
 		if (!enc->vt4) m4tables(enc);
 		enc->r4 = [[m4cmd(enc) renderCommandEncoderWithDescriptor:rp] retain];
 		[rp release];
-		// The game relies on the classic encoder's default viewport (it never sets one through this backend); its width/height
-		// arguments are 0 on several passes, so fall back to the first attachment's size only when they are unusable.
-		if (width <= 0 || height <= 0) {
+		// The classic encoder never sets a viewport: Metal defaults it to the render target. Mirror that exactly (the
+		// width/height arguments are the pass's own sizes, 0 or a different scale on several passes; a small viewport would
+		// clip every draw).
+		{
 			id<MTLTexture> t0 = nil;
 			for (int i = 0; i < count && !t0; i++) t0 = colors[i];
 			if (!t0) t0 = depth;
-			if (t0) { width = (int) t0.width; height = (int) t0.height; }
+			if (t0) {
+				if (m4Log >= 2 && ((int) t0.width != width || (int) t0.height != height))
+					fprintf(stderr, "mcopt-metal4: pass args %dx%d vs target %lux%lu (using the target)\n", width, height,
+						(unsigned long) t0.width, (unsigned long) t0.height);
+				width = (int) t0.width; height = (int) t0.height;
+			}
 		}
 		if (!enc->r4) { fprintf(stderr, "mcopt-metal4: no render encoder for pass %dx%d\n", width, height); return 0; }
 		m4Passes++;
@@ -2014,6 +2022,8 @@ void mc_r_pipeline(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLDepthStencilS
 	float biasConstant, float biasSlope, int primitive) {
 	if (enc->ctx->m4.enabled) {
 		id<MTL4RenderCommandEncoder> r = enc->r4;
+		if (!pso) m4NilPso++;
+		if (!r) m4NilEnc++;
 		[r setRenderPipelineState:pso];
 		if (depth) [r setDepthStencilState:depth];
 		if (depth && depth.label.length) enc->tlDepthWritten = 1;
@@ -2507,15 +2517,27 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 		@autoreleasepool {
 			MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
 			rp.colorAttachments[0].texture = drawable.texture;
-			rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			// MCOPT_METAL4_PRESENT_TEST=1: clear the drawable green. Green on screen proves this pass executes; if the screen
+			// keeps the old content, the pass never runs (and the red is the stale frame).
+			if (getenv("MCOPT_METAL4_PRESENT_TEST")) {
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+			} else {
+				rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			}
 			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 			rp.renderTargetWidth = drawable.texture.width;
 			rp.renderTargetHeight = drawable.texture.height;
 			m4resident(enc, src);
 			m4resident(enc, drawable.texture);
 			if (!enc->vt4) m4tables(enc);
-			id<MTL4RenderCommandEncoder> r = [m4cmd(enc) renderCommandEncoderWithDescriptor:rp];
+			id<MTL4CommandBuffer> pcb = m4cmd(enc);
+			if (m4Log) fprintf(stderr, "mcopt-metal4: present pass into cb %p (drawable %p)\n", (void *) pcb, (void *) drawable);
+			id<MTL4RenderCommandEncoder> r = [pcb renderCommandEncoderWithDescriptor:rp];
+			if (m4Log) fprintf(stderr, "mcopt-metal4: present encoder %p (drawable fmt %lu) pass fmt %lu\n",
+				(void *) r, (unsigned long) drawable.texture.pixelFormat, (unsigned long) rp.colorAttachments[0].texture.pixelFormat);
 			[rp release];
+			if (!r) { fprintf(stderr, "mcopt-metal4: no encoder for the present pass (drawable %lux%lu)\n", (unsigned long) drawable.texture.width, (unsigned long) drawable.texture.height); return; }
 			[r setViewport:(MTLViewport) {0, 0, drawable.texture.width, drawable.texture.height, 0, 1}];
 			[r setScissorRect:(MTLScissorRect) {0, 0, drawable.texture.width, drawable.texture.height}];
 			[r setRenderPipelineState:enc->ctx->present];
