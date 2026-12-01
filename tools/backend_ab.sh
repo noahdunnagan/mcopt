@@ -10,8 +10,8 @@ FRAMEWORKS="-framework CoreGraphics -framework CoreVideo -framework Foundation -
 $CF -dynamiclib -install_name @rpath/libmcmetal_ab.dylib $FRAMEWORKS -o "$OUT/libmcmetal_ab.dylib" \
 	"$N/mcmetal.m" "$N/mclod.m" "$N/lodseam.m" "$N/lodmesh.c" "$N/lodnoise.c" "$N/rec.m" "$N/mcown.m" "$N/mccap.m" 2>/dev/null
 $CF "$CD/tools/backend_ab.m" "$OUT/libmcmetal_ab.dylib" $FRAMEWORKS -o "$OUT/backend_ab"
-DYLD_LIBRARY_PATH="$OUT" "$OUT/backend_ab" classic | grep -v '^\[mcopt' > "$OUT/classic.txt"
-DYLD_LIBRARY_PATH="$OUT" "$OUT/backend_ab" m4 | grep -v '^\[mcopt' > "$OUT/m4.txt"
+DYLD_LIBRARY_PATH="$OUT" "$OUT/backend_ab" classic | grep -v '^\[mcopt' | sed -E 's/^classic: //' > "$OUT/classic.txt"
+DYLD_LIBRARY_PATH="$OUT" "$OUT/backend_ab" m4 | grep -v '^\[mcopt' | sed -E 's/^m4: //' > "$OUT/m4.txt"
 echo "classic: $(cat "$OUT/classic.txt")"
 echo "m4:      $(cat "$OUT/m4.txt")"
 A=$(cat "$OUT/classic.txt")
