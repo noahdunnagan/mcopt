@@ -22,6 +22,9 @@ void mc_metal4_on(void) { metal4On = 1; }
 void mc_metal4_off(void) { metal4Off = 1; }
 // -Dmcopt.metal4.frame=true (Java, before mc_create) or MCOPT_METAL4_FRAME=1: the backend's whole frame on Metal 4.
 static int metal4Frame;
+// The slot rotation (allocator + staging) and the frame counter are shared: the game creates command buffers from upload
+// threads too, and two threads picking the same slot corrupts both command streams (lost texture uploads -> magenta atlas).
+static os_unfair_lock m4SlotLock = OS_UNFAIR_LOCK_INIT;
 static int metal4FrameLogged;  // (guards one-shot logs from the frame path)
 // MCOPT_METAL4_LOG=1: once a second, what the frame path actually did (commits/presents/feedbacks/draws). Diagnosis only.
 static int m4probeWanted(void) { static int on = -1; if (on < 0) { const char *e = getenv("MCOPT_METAL4_READBACK"); on = e && strcmp(e, "0") != 0; } return on; }
@@ -644,6 +647,8 @@ static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 	if ((m4Frames & 31) == 0) m4residencySweep(m);
 	// Pick a slot whose previous command buffer finished (feedback fired). At 900 fps the GPU can be more than M4_SLOTS
 	// frames behind; resetting a busy slot's allocator corrupts its command stream and that frame's draws vanish.
+	os_unfair_lock_lock(&m4SlotLock);
+	m4Frames++;
 	int slot = -1;
 	for (int t = 0; t < M4_SLOTS; t++) {
 		int candidate = (m->slot + t) % M4_SLOTS;
@@ -651,13 +656,16 @@ static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 	}
 	if (slot < 0) {  // every slot is in flight (pathological): wait for the oldest one
 		slot = m->slot;
+		m->slot = (slot + 1) % M4_SLOTS;
+		os_unfair_lock_unlock(&m4SlotLock);
 		dispatch_group_wait(m->slotGroup[slot], DISPATCH_TIME_FOREVER);
+		os_unfair_lock_lock(&m4SlotLock);
 	}
-	m->slot = (slot + 1) % M4_SLOTS;
+	else m->slot = (slot + 1) % M4_SLOTS;
+	os_unfair_lock_unlock(&m4SlotLock);
 	enc->m4slot = slot;
 	[m->alloc[slot] reset];
 	enc->cb4 = [enc->ctx->device newCommandBuffer];
-	m4Frames++;
 	[enc->cb4 beginCommandBufferWithAllocator:m->alloc[enc->m4slot]];
 	[enc->cb4 useResidencySet:m->residency];
 	enc->bytesOffset = 0;
@@ -665,14 +673,18 @@ static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 }
 
 // Metal 4 residency is explicit: every resource reached by address/argument table (and every attachment) must be in the set.
+// The game uploads textures from worker threads (atlas stitching), so the set and its cache are serialized.
+static os_unfair_lock m4ResidencyLock = OS_UNFAIR_LOCK_INIT;
 static void m4resident(Enc *enc, id resource) {
 	Metal4Frame *m = &enc->ctx->m4;
 	if (!resource) return;
+	os_unfair_lock_lock(&m4ResidencyLock);
 	for (int i = 0; i < m->residentCount; i++) {
-		if (m->resident[i] == (id) resource) { m->residentFrame[i] = m4Frames; return; }  // (age refreshes on every use)
+		if (m->resident[i] == (id) resource) { m->residentFrame[i] = m4Frames; os_unfair_lock_unlock(&m4ResidencyLock); return; }  // (age refreshes on every use)
 	}
 	if (m->residentCount >= (int) (sizeof m->resident / sizeof m->resident[0])) {
 		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: residency set full (%d resources); new resources are NOT resident\n", m->residentCount);
+		os_unfair_lock_unlock(&m4ResidencyLock);
 		return;
 	}
 	m->resident[m->residentCount] = (id) resource;
@@ -680,7 +692,13 @@ static void m4resident(Enc *enc, id resource) {
 	m->residentCount++;
 	if (m4Log && (m->residentCount % 4096) == 0) fprintf(stderr, "mcopt-metal4: residency %d resources\n", m->residentCount);
 	[m->residency addAllocation:(id<MTLAllocation>) resource];
+	// A texture view's parent must be resident too (the view itself is not the allocation the GPU reads).
+	if ([(id) resource conformsToProtocol:@protocol(MTLTexture)]) {  // (a view is not the allocation the GPU reads)
+		id<MTLTexture> parent = [(id<MTLTexture>) resource parentTexture];
+		if (parent) [m->residency addAllocation:(id<MTLAllocation>) parent];
+	}
 	[m->residency commit];
+	os_unfair_lock_unlock(&m4ResidencyLock);
 }
 
 static void endBlit4(Enc *enc) {
