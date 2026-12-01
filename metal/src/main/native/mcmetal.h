@@ -57,7 +57,8 @@ typedef struct {
 	// leaves in that commit's feedback (which Metal calls after completion). Without this, a slot reused while its
 	// command buffer is still executing loses that frame's draws (measured: the last frame's colour never landed).
 	dispatch_group_t slotGroup[M4_SLOTS];
-	id<MTLBuffer> resident[1024];   // resources already added to the residency set (by pointer)
+	id<MTLBuffer> resident[65536];  // resources in the residency set (by pointer; the game allocates arenas per frame)
+	unsigned long residentFrame[65536];  // (frame the resource was added; the sweep expires entries older than the grace)
 	int residentCount;
 	int slot;
 	int enabled;

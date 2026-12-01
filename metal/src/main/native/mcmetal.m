@@ -612,9 +612,31 @@ void mc_enc_counters(int *out) {
 static void endRender(Enc *enc);  // (defined below)
 static void *m4bytes(Enc *enc, int length);  // (defined below)
 
+// The game allocates transient resources every frame, so the residency set would grow forever. Expire entries older than a
+// grace period comfortably beyond the frames in flight (M4_SLOTS * a few); a sweep runs every 32 frames.
+#define M4_RESIDENCY_GRACE 64
+static void m4residencySweep(Metal4Frame *m) {
+	if (m->residentCount == 0) return;
+	int w = 0;
+	for (int i = 0; i < m->residentCount; i++) {
+		if (m4Frames - m->residentFrame[i] > M4_RESIDENCY_GRACE) {
+			[m->residency removeAllocation:(id<MTLAllocation>) m->resident[i]];
+		} else {
+			m->resident[w] = m->resident[i];
+			m->residentFrame[w] = m->residentFrame[i];
+			w++;
+		}
+	}
+	if (w != m->residentCount) {
+		m->residentCount = w;
+		[m->residency commit];
+	}
+}
+
 static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 	if (enc->cb4) return enc->cb4;
 	Metal4Frame *m = &enc->ctx->m4;
+	if ((m4Frames & 31) == 0) m4residencySweep(m);
 	// Pick a slot whose previous command buffer finished (feedback fired). At 900 fps the GPU can be more than M4_SLOTS
 	// frames behind; resetting a busy slot's allocator corrupts its command stream and that frame's draws vanish.
 	int slot = -1;
@@ -641,9 +663,17 @@ static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 static void m4resident(Enc *enc, id resource) {
 	Metal4Frame *m = &enc->ctx->m4;
 	if (!resource) return;
-	for (int i = 0; i < m->residentCount; i++) if (m->resident[i] == (id) resource) return;
-	if (m->residentCount >= (int) (sizeof m->resident / sizeof m->resident[0])) return;  // ponytail: cap, far beyond one session's working set
-	m->resident[m->residentCount++] = (id) resource;
+	for (int i = 0; i < m->residentCount; i++) {
+		if (m->resident[i] == (id) resource) { m->residentFrame[i] = m4Frames; return; }  // (age refreshes on every use)
+	}
+	if (m->residentCount >= (int) (sizeof m->resident / sizeof m->resident[0])) {
+		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: residency set full (%d resources); new resources are NOT resident\n", m->residentCount);
+		return;
+	}
+	m->resident[m->residentCount] = (id) resource;
+	m->residentFrame[m->residentCount] = m4Frames;
+	m->residentCount++;
+	if (m4Log && (m->residentCount % 4096) == 0) fprintf(stderr, "mcopt-metal4: residency %d resources\n", m->residentCount);
 	[m->residency addAllocation:(id<MTLAllocation>) resource];
 	[m->residency commit];
 }
@@ -1291,9 +1321,11 @@ void *mc_enc_commit(Enc *enc) {
 		enc->presentSrc = nil;
 		dispatch_group_enter(m->slotGroup[enc->m4slot]);
 		int commitSlot = enc->m4slot;
+		int deferPresent = getenv("MCOPT_METAL4_PRESENT_DEFER") != NULL;
 		MTL4CommitOptions *opts = [MTL4CommitOptions new];
 		[opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
 			dispatch_group_leave(m->slotGroup[commitSlot]);
+			if (deferPresent && d) [d present];  // (alternative to the immediate present below; the drawable was signalled)
 			m4Feedbacks++;
 			m4probeReport();
 			m4stats();
@@ -1312,7 +1344,7 @@ void *mc_enc_commit(Enc *enc) {
 			// Presenting from the commit feedback (the stage-1 workaround) left the window un-updated, and signalling
 			// without a prior present path crashed inside QuartzCore.
 			[m->queue signalDrawable:d];
-			[d present];
+			if (!deferPresent) [d present];
 		}
 		enc->bytesOffset = 0;
 		return done;
@@ -2484,6 +2516,7 @@ void mc_layer_configure(Ctx *ctx, CAMetalLayer *layer, int width, int height, in
 	layer.drawableSize = CGSizeMake(width, height);
 	// vsync: bit 0 = display sync; bits 8-15 = maximumDrawableCount (0 = the default, 3; -Dmcopt.metal.drawables)
 	layer.displaySyncEnabled = (vsync & 1) != 0;
+	if (getenv("MCOPT_METAL4_SYNC")) layer.displaySyncEnabled = YES;  // (diagnosis: force display sync)
 	int drawables = (vsync >> 8) & 0xff;
 	layer.maximumDrawableCount = drawables == 2 || drawables == 3 ? drawables : 3;
 }
@@ -2724,6 +2757,27 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 		[r setFragmentTexture:src atIndex:0];
 		[r setFragmentSamplerState:enc->ctx->presentSampler atIndex:0];
 		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		// Control for the Metal 4 animated-present test: the same animated solid draw through the classic encoder.
+		const char *tdc = getenv("MCOPT_METAL4_TESTDRAW");
+		if (tdc && !strcmp(tdc, "3")) {
+			static id<MTLRenderPipelineState> ctrlPso;
+			static MTLPixelFormat ctrlFmt;
+			static unsigned long ctrlFrames;
+			if (!ctrlPso || ctrlFmt != drawable.texture.pixelFormat) {
+				ctrlFmt = drawable.texture.pixelFormat;
+				MTLRenderPipelineDescriptor *cpd = [[MTLRenderPipelineDescriptor new] autorelease];
+				cpd.vertexFunction = [[enc->ctx->builtins newFunctionWithName:@"clear_vs"] autorelease];
+				cpd.fragmentFunction = [[enc->ctx->builtins newFunctionWithName:@"clear_fs"] autorelease];
+				cpd.colorAttachments[0].pixelFormat = ctrlFmt;
+				ctrlPso = [enc->ctx->device newRenderPipelineStateWithDescriptor:cpd error:nil];
+			}
+			float anim = (float) (ctrlFrames++ & 0xff) / 255.0f;
+			struct { float color[4]; float depth; float pad[3]; } c = {{anim, 0, 1.0f - anim, 1}, 0, {0}};
+			[r setRenderPipelineState:ctrlPso];
+			[r setVertexBytes:&c length:sizeof c atIndex:0];
+			[r setFragmentBytes:&c length:sizeof c atIndex:0];
+			[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
 		[r endEncoding];
 		double encodedAt = CACurrentMediaTime();
 		[cmd(enc) addCompletedHandler:^(id<MTLCommandBuffer> b) { gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1; }];
