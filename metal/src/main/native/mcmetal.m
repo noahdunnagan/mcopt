@@ -69,7 +69,13 @@ static void m4probeReport(void) {
 	}
 	if (!m4probePending || !m4probeBuf) return;
 	m4probePending = 0;
-	if (m4probeDump()) { m4probeWritePPM(m4probeBuf, "/tmp/m4-frame.ppm", 512, 288); return; }
+	if (m4probeDump()) {
+		m4probeWritePPM(m4probeBuf, "/tmp/m4-frame.ppm", 512, 288);
+		// Prove the next copy is fresh: zero the buffer now; a dump that still has content means the copy ran again.
+		memset(m4probeBuf.contents, 0, 512 * 288 * 4);
+		if (m4Log) fprintf(stderr, "mcopt-metal4: frame dump at present %ld (passes %ld)\n", m4Presents, m4Passes);
+		return;
+	}
 	const uint8_t *p = m4probeBuf.contents;
 	uint64_t r = 0, g = 0, b = 0;
 	int rmin = 255, rmax = 0, gmin = 255, gmax = 0;
@@ -998,6 +1004,10 @@ static void endRender(Enc *enc) {
 			if (enc->colors[i]) [enc->r4 setColorStoreAction:(enc->dead >> i & 1) || enc->colors[i].storageMode == MTLStorageModeMemoryless
 				? MTLStoreActionDontCare : MTLStoreActionStore atIndex:i];
 		}
+		if (m4Log >= 2) fprintf(stderr, "mcopt-metal4 end pass: color0 %p store %s dead 0x%x depth %p store %s\n",
+			(void *) (enc->colorCount ? enc->colors[0] : nil),
+			(enc->colorCount && enc->colors[0] && !((enc->dead & 1) || enc->colors[0].storageMode == MTLStorageModeMemoryless)) ? "store" : "dontcare",
+			(unsigned) enc->dead, (void *) enc->depth, (enc->depth && !(enc->dead & DEAD_DEPTH)) ? "store" : "dontcare");
 		if (enc->depth) [enc->r4 setDepthStoreAction:(enc->dead & DEAD_DEPTH) ? MTLStoreActionDontCare : MTLStoreActionStore];
 		[enc->r4 endEncoding];
 		[enc->r4 release];
@@ -1976,6 +1986,16 @@ void mc_render_resume(Enc *enc, id<MTLComputeCommandEncoder> compute) {
 
 // Metal 4 has no setVertexBytes/setFragmentBytes: the block goes into the frame slot's staging buffer and the argument
 // tables get its address. 256-byte aligned; 2 MiB a slot a frame (vanilla's uniform blocks are tiny).
+// The working microbench (tools/metal4_bench.m) binds its resources and *then* sets the argument table, and it renders
+// identical pixels. The backend sets the table once per pass, before the game's binds. Metal documents the snapshot as
+// happening when a draw is encoded, but this is the one ordering difference left, so mirror the proven one: refresh the
+// encoder's table bindings right before each draw (two driver calls; revisit if profiling shows it matters).
+static void m4syncTables(Enc *enc) {
+	if (!enc->r4) return;
+	[enc->r4 setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+	[enc->r4 setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+}
+
 static void *m4bytes(Enc *enc, int length) {
 	Metal4Frame *m = &enc->ctx->m4;
 	uint64_t need = ((uint64_t) length + 255) & ~(uint64_t) 255;
@@ -2013,14 +2033,39 @@ void mc_r_pipeline(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLDepthStencilS
 	enc->primitive = (MTLPrimitiveType) primitive;
 }
 
+// MCOPT_BINDLOG=1: the first few buffer-0 bindings of each path (address/offset and, for shared storage, the first four
+// floats the shader will read). Comparing a world draw between the classic and the Metal 4 path finds a wrong binding.
+static int m4BindLog;
+static int m4VbLog;
+static void vblog(const char *path, int index, id<MTLBuffer> buffer, uint64_t offset) {
+	if (!getenv("MCOPT_BINDLOG") || m4VbLog >= 30) return;
+	m4VbLog++;
+	fprintf(stderr, "mcopt-vblog %s: #%d index %d ptr 0x%lx len %lu off %llu\n", path, m4VbLog, index,
+		(unsigned long) buffer.contents, (unsigned long) buffer.length, (unsigned long long) offset);
+}
+static void bindlog(const char *path, int index, id<MTLBuffer> buffer, uint64_t offset, id<MTLTexture> depth) {
+	if (!getenv("MCOPT_BINDLOG") || m4BindLog >= 60) return;
+	// (only world passes: a depth attachment is open; GUI/overlay passes have none, so the sequences line up)
+	if (!depth) return;
+	m4BindLog++;
+	float v[4] = {0};
+	if ((buffer.storageMode == MTLStorageModeShared || buffer.storageMode == MTLStorageModeManaged) && buffer.contents && offset + 16 <= buffer.length)
+		memcpy(v, (uint8_t *) buffer.contents + offset, 16);
+	fprintf(stderr, "mcopt-bindlog %s: #%d index %d ptr 0x%lx len %lu off %llu first4 %.6g %.6g %.6g %.6g\n",
+		path, m4BindLog, index, (unsigned long) buffer.contents, (unsigned long) buffer.length,
+		(unsigned long long) offset, v[0], v[1], v[2], v[3]);
+}
+
 void mc_r_buffer(Enc *enc, int index, id<MTLBuffer> buffer, uint64_t offset) {
 	if (enc->ctx->m4.enabled) {
 		m4resident(enc, buffer);
 		if (index > m4MaxBuf) { m4MaxBuf = index; if (m4Log) fprintf(stderr, "mcopt-metal4: buffer bind index %d (table max 30)\n", index); }
+		bindlog("m4", index, buffer, offset, enc->depth);
 		[enc->vt4 setAddress:(buffer.gpuAddress + offset) atIndex:index];
 		[enc->ft4 setAddress:(buffer.gpuAddress + offset) atIndex:index];
 		return;
 	}
+	bindlog("classic", index, buffer, offset, enc->depth);
 	[enc->render setVertexBuffer:buffer offset:offset atIndex:index];
 	[enc->render setFragmentBuffer:buffer offset:offset atIndex:index];
 }
@@ -2029,13 +2074,25 @@ void mc_r_vertex_buffer(Enc *enc, int index, id<MTLBuffer> buffer, uint64_t offs
 	if (enc->ctx->m4.enabled) {
 		m4resident(enc, buffer);
 		if (index > m4MaxBuf) { m4MaxBuf = index; if (m4Log) fprintf(stderr, "mcopt-metal4: vertex buffer bind index %d (table max 30)\n", index); }
+		vblog("m4", index, buffer, offset);
 		[enc->vt4 setAddress:(buffer.gpuAddress + offset) atIndex:index];
 		return;
 	}
+	vblog("classic", index, buffer, offset);
 	[enc->render setVertexBuffer:buffer offset:offset atIndex:index];
 }
 
+static int m4ByLog;
+static void bylog(const char *path, int index, const void *bytes, int length) {
+	if (!getenv("MCOPT_BINDLOG") || m4ByLog >= 12) return;
+	m4ByLog++;
+	const float *f = (const float *) bytes;
+	fprintf(stderr, "mcopt-bylog %s: #%d index %d len %d first8 %g %g %g %g %g %g %g %g\n", path, m4ByLog, index, length,
+		f[0], f[1], f[2], f[3], length >= 32 ? f[4] : 0, length >= 32 ? f[5] : 0, length >= 32 ? f[6] : 0, length >= 32 ? f[7] : 0);
+}
+
 void mc_r_bytes(Enc *enc, int index, const void *bytes, int length) {
+	bylog(enc->ctx->m4.enabled ? "m4" : "classic", index, bytes, length);
 	// A uniform block's std140 size isn't always a multiple of 16, but the translated MSL struct is (its alignment): bind the
 	// struct's size, zero-padded. Every member keeps its bytes; only the struct's tail padding was outside (Metal API validation:
 	// "has space for N bytes, but argument has a length(N+4..8)").
@@ -2089,7 +2146,13 @@ void mc_r_use(Enc *enc, id<MTLBuffer> buffer) {
 	if (enc->ctx->m4.enabled) { m4resident(enc, buffer); return; }  // MTL4 has no useResource: residency set instead
 	[enc->render useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
 }
+static int m4IxLog;
 void mc_r_index(Enc *enc, id<MTLBuffer> buffer, int intIndices) {
+	if (getenv("MCOPT_BINDLOG") && m4IxLog < 10) {
+		m4IxLog++;
+		fprintf(stderr, "mcopt-ixlog %s: #%d len %lu int32 %d\n", enc->ctx->m4.enabled ? "m4" : "classic",
+			m4IxLog, (unsigned long) buffer.length, intIndices);
+	}
 	enc->indexBuffer = buffer;
 	enc->indexType = intIndices ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
 	enc->indexSize = intIndices ? 4 : 2;
@@ -2115,6 +2178,7 @@ void mc_r_draw(Enc *enc, int vertexCount, int instances, int firstVertex, int fi
 	}
 	if (enc->ctx->m4.enabled) {
 		m4Draws++;
+		m4syncTables(enc);
 		[enc->r4 drawPrimitives:enc->primitive vertexStart:firstVertex vertexCount:vertexCount instanceCount:instances baseInstance:firstInstance];
 		return;
 	}
@@ -2133,6 +2197,7 @@ void mc_r_draw_indexed(Enc *enc, int indexCount, int instances, int firstIndex, 
 		uint64_t off = (uint64_t) firstIndex * enc->indexSize;
 		m4resident(enc, ib);
 		m4DrawIndexed++;
+		m4syncTables(enc);
 		[enc->r4 drawIndexedPrimitives:enc->primitive indexCount:indexCount indexType:enc->indexType
 			indexBuffer:(ib.gpuAddress + off) indexBufferLength:(NSUInteger) (ib.length - off)
 			instanceCount:instances baseVertex:baseVertex baseInstance:firstInstance];
@@ -2206,6 +2271,7 @@ void mc_r_draw_indexed_indirect(Enc *enc, id<MTLBuffer> buffer, uint64_t offset,
 			m4resident(enc, ib);
 			m4resident(enc, buffer);
 			m4DrawIndirect++;
+			m4syncTables(enc);
 			[enc->r4 drawIndexedPrimitives:enc->primitive indexType:enc->indexType indexBuffer:ib.gpuAddress
 				indexBufferLength:ib.length indirectBuffer:(buffer.gpuAddress + offset + (uint64_t) i * 20)];
 			continue;
@@ -2465,6 +2531,7 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 				m4resident(enc, m4probeBuf);
 				@autoreleasepool {
 					id<MTL4ComputeCommandEncoder> c = [m4cmd(enc) computeCommandEncoder];
+					[c fillBuffer:m4probeBuf range:NSMakeRange(0, (NSUInteger) pw * 4 * ph) value:0xAB];  // (if the copy fails, the dump is uniformly 0xAB)
 					[c copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger) (src.width / 2) - pw / 2, (NSUInteger) (src.height / 2) - ph / 2, 0)
 						sourceSize:MTLSizeMake(pw, ph, 1) toBuffer:m4probeBuf destinationOffset:0 destinationBytesPerRow:pw * 4 destinationBytesPerImage:pw * 4 * ph];
 					[c endEncoding];
