@@ -57,6 +57,8 @@ static const char *kMSL =
 	"fragment float4 fs_const() { return float4(0.2, 0.4, 0.6, 1.0); }\n"
 	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(0, 0)); }\n"
 	"fragment float4 fs_tex_uv(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(in.uv * 64.0)); }\n"
+	"fragment float4 fs_tex_2820(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(28, 20)); }\n"
+	"fragment float4 fs_tex_88(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) { return tex.read(uint2(8, 8)); }\n"
 	"struct VIn { float3 pos [[attribute(0)]]; uchar4 col [[attribute(1)]]; float2 uv [[attribute(2)]]; };\n"
 	"vertex VOut vs_multi(VIn in [[stage_in]]) { VOut o; o.pos = float4(in.pos, 1.0); o.uv = in.uv; return o; }\n"
 	"fragment float4 fs_multi(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
@@ -131,6 +133,8 @@ int main(int argc, char **argv) {
 			0, 2,
 		};
 		id<MTLRenderPipelineState> pMulti = mc_pipeline_new(ctx, lib, "vs_multi", lib, "fs_multi", multiDesc, err, sizeof err);
+		id<MTLRenderPipelineState> pFixed0 = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex_2820", colorDesc, err, sizeof err);
+		id<MTLRenderPipelineState> pFixed1 = mc_pipeline_new(ctx, lib, "vs_screen", lib, "fs_tex_88", colorDesc, err, sizeof err);
 		if (!pUniform || !pConst || !pVbuf || !pTex) { fprintf(stderr, "backend_ab: pipeline: %s\n", err); return 2; }
 		(void) pConst;
 
@@ -319,6 +323,33 @@ int main(int argc, char **argv) {
 			mc_r_texture(enc, 0, tB, nil);
 			mc_r_draw(enc, 3, 1, 0, 0);
 			finish(enc, "P-two-textures");
+		}
+		// Q: a sprite written into a REGION of a mipmapped private texture (destX/destY), then sampled through mip
+		// views — exactly how the block atlas is built (sprites at arbitrary positions, mips 0..3).
+		{
+			id<MTLTexture> big = mc_texture_new(ctx, 70, 64, 64, 1, 3, 5, 0);
+			id<MTLBuffer> spr = mc_buffer_new(ctx, 16 * 16 * 4);
+			unsigned char *s = (unsigned char *) mc_buffer_contents(spr);
+			for (int i = 0; i < 16 * 16; i++) { s[i * 4] = 240; s[i * 4 + 1] = 20; s[i * 4 + 2] = 90; s[i * 4 + 3] = 255; }
+			id<MTLBuffer> spr1 = mc_buffer_new(ctx, 8 * 8 * 4);
+			unsigned char *s1 = (unsigned char *) mc_buffer_contents(spr1);
+			for (int i = 0; i < 8 * 8; i++) { s1[i * 4] = 15; s1[i * 4 + 1] = 60; s1[i * 4 + 2] = 250; s1[i * 4 + 3] = 255; }
+			Enc *e0 = mc_enc_new(ctx);
+			mc_blit_buffer_to_texture(e0, spr, 0, 64, 64 * 16, big, 0, 0, 20, 12, 16, 16);
+			mc_blit_buffer_to_texture(e0, spr1, 0, 32, 32 * 8, big, 0, 1, 4, 4, 8, 8);
+			void *d0 = mc_enc_commit(e0); mc_cmd_wait(d0); mc_release(d0);
+			// mip 0: sample inside the sprite (28,20); mip 1: view and sample (8,8)
+			Enc *enc = frame(0, 0, 0);
+			mc_r_pipeline(enc, pFixed0, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc, 0, big, nil);
+			mc_r_draw(enc, 3, 1, 0, 0);
+			finish(enc, "Q-region-mip0");  // expect 240,20,90 (the sprite at 20,12..36,28)
+			id<MTLTexture> v1 = mc_texture_view(big, 1, 1);
+			Enc *enc1 = frame(0, 0, 0);
+			mc_r_pipeline(enc1, pFixed1, nil, 0, 0, 0, 0, 3);
+			mc_r_texture(enc1, 0, v1 ? v1 : big, nil);
+			mc_r_draw(enc1, 3, 1, 0, 0);
+			finish(enc1, "Q-region-mip1");  // expect 15,60,250 (the sprite at mip 1, 4,4..12,12)
 		}
 		// F: two draws in ONE pass with different uniforms: the second must win (argument-table snapshot per draw)
 		{

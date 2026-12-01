@@ -1605,8 +1605,14 @@ void mc_blit_fill(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, uint64_t leng
 	[blit(enc) fillBuffer:buffer range:NSMakeRange(offset, length) value:(uint8_t) value];
 }
 
+// MCOPT_BLITLOG=1: how many texture writes the backend is handed (writeToTexture -> this), and their pixel count.
+static long texWriteCalls, texWritePixels;
 void mc_blit_buffer_to_texture(Enc *enc, id<MTLBuffer> src, uint64_t offset, int bytesPerRow, int bytesPerImage,
 	id<MTLTexture> dst, int slice, int mip, int x, int y, int w, int h) {
+	texWriteCalls++;
+	texWritePixels += (long) w * h;
+	if (getenv("MCOPT_BLITLOG") && (texWriteCalls % 1000) == 0)
+		fprintf(stderr, "mcopt-blitlog %s: texture writes %ld, pixels %ld\n", enc->ctx->m4.enabled ? "m4" : "classic", texWriteCalls, texWritePixels);
 	if (enc->ctx->m4.enabled) {
 		m4resident(enc, src);
 		m4resident(enc, dst);
