@@ -2624,11 +2624,14 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 			[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 			// MCOPT_METAL4_TESTDRAW=1: a solid blue full-screen triangle *after* the present draw. Blue on screen proves an
 			// MTL4 encoder's draw reaches the drawable; the frame texture (red clear) then proves the game's draws don't.
-			if (getenv("MCOPT_METAL4_TESTDRAW") && !strcmp(getenv("MCOPT_METAL4_TESTDRAW"), "1")) {
+			const char *tdv = getenv("MCOPT_METAL4_TESTDRAW");
+			if (tdv && (!strcmp(tdv, "1") || !strcmp(tdv, "3"))) {
 				static id<MTLRenderPipelineState> testPso;
 				if (!testPso) testPso = ctxTestPso(enc->ctx, drawable.texture.pixelFormat);
 				if (testPso) {
-					struct { float color[4]; float depth; float pad[3]; } c = {{0, 0, 1, 1}, 0, {0}};
+					// mode 3 animates the colour per frame: two captures that differ prove the window is updating.
+					float anim = (tdv && !strcmp(tdv, "3")) ? (float) (m4Frames & 0xff) / 255.0f : 0.0f;
+					struct { float color[4]; float depth; float pad[3]; } c = {{anim, 0, 1.0f - anim, 1}, 0, {0}};
 					void *p = m4bytes(enc, sizeof c);
 					if (p) {
 						memcpy(p, &c, sizeof c);
