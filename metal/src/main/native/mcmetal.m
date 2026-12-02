@@ -629,6 +629,7 @@ static void m4residencySweep(Metal4Frame *m) {
 	for (int i = 0; i < m->residentCount; i++) {
 		if (m4Frames - m->residentFrame[i] > M4_RESIDENCY_GRACE) {
 			[m->residency removeAllocation:(id<MTLAllocation>) m->resident[i]];
+			[(id) m->resident[i] release];  // (the reference m4residentAdd took)
 		} else {
 			m->resident[w] = m->resident[i];
 			m->residentFrame[w] = m->residentFrame[i];
@@ -675,27 +676,36 @@ static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
 // Metal 4 residency is explicit: every resource reached by address/argument table (and every attachment) must be in the set.
 // The game uploads textures from worker threads (atlas stitching), so the set and its cache are serialized.
 static os_unfair_lock m4ResidencyLock = OS_UNFAIR_LOCK_INIT;
-static void m4resident(Enc *enc, id resource) {
-	Metal4Frame *m = &enc->ctx->m4;
+// (lock held)
+static void m4residentAdd(Metal4Frame *m, id resource) {
 	if (!resource) return;
-	os_unfair_lock_lock(&m4ResidencyLock);
 	for (int i = 0; i < m->residentCount; i++) {
-		if (m->resident[i] == (id) resource) { m->residentFrame[i] = m4Frames; os_unfair_lock_unlock(&m4ResidencyLock); return; }  // (age refreshes on every use)
+		if (m->resident[i] == (id) resource) { m->residentFrame[i] = m4Frames; return; }  // (age refreshes on every use)
 	}
 	if (m->residentCount >= (int) (sizeof m->resident / sizeof m->resident[0])) {
 		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: residency set full (%d resources); new resources are NOT resident\n", m->residentCount);
-		os_unfair_lock_unlock(&m4ResidencyLock);
 		return;
 	}
+	// Metal 4 does not retain resources that a command buffer reaches through an argument table or a GPU address: the app
+	// must keep them alive until the work finishes. The classic path's command buffer did that for us. Hold a reference
+	// here and drop it when the sweep expires the entry (M4_RESIDENCY_GRACE frames after its last use).
+	[resource retain];
 	m->resident[m->residentCount] = (id) resource;
 	m->residentFrame[m->residentCount] = m4Frames;
 	m->residentCount++;
 	if (m4Log && (m->residentCount % 4096) == 0) fprintf(stderr, "mcopt-metal4: residency %d resources\n", m->residentCount);
 	[m->residency addAllocation:(id<MTLAllocation>) resource];
+}
+
+static void m4resident(Enc *enc, id resource) {
+	Metal4Frame *m = &enc->ctx->m4;
+	if (!resource) return;
+	os_unfair_lock_lock(&m4ResidencyLock);
+	m4residentAdd(m, resource);
 	// A texture view's parent must be resident too (the view itself is not the allocation the GPU reads).
-	if ([(id) resource conformsToProtocol:@protocol(MTLTexture)]) {  // (a view is not the allocation the GPU reads)
+	if ([(id) resource conformsToProtocol:@protocol(MTLTexture)]) {
 		id<MTLTexture> parent = [(id<MTLTexture>) resource parentTexture];
-		if (parent) [m->residency addAllocation:(id<MTLAllocation>) parent];
+		if (parent) m4residentAdd(m, parent);
 	}
 	[m->residency commit];
 	os_unfair_lock_unlock(&m4ResidencyLock);
