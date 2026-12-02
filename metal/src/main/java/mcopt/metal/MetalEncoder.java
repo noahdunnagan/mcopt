@@ -164,6 +164,10 @@ final class MetalEncoder implements CommandEncoderBackend {
 		this.afterThisFrame.add(() -> Native.release(handle));
 	}
 
+	/** -Dmcopt.debug.present=true: count submits that carry a present (to see whether the present encoder is submitted at all). */
+	static final boolean DBG_PRESENT_SUBMIT = Boolean.getBoolean("mcopt.debug.present");
+	private static long dbgPresentedSubmits;
+
 	void afterGpuFinishes(Runnable r) {
 		this.afterThisFrame.add(r);
 	}
@@ -200,6 +204,9 @@ final class MetalEncoder implements CommandEncoderBackend {
 			net.minecraft.client.renderer.GameRenderer game = net.minecraft.client.Minecraft.getInstance().gameRenderer;
 			GpuTexture depth = game != null ? game.mainRenderTarget().getDepthTexture() : null;
 			if (depth instanceof MetalTexture t) Native.discard(this.enc, t.handle);  // (no-op unless it is the open encoder's depth)
+		}
+		if (DBG_PRESENT_SUBMIT && this.presentedThisSubmit) {
+			if (++dbgPresentedSubmits % 120 == 1) System.out.println("[mcopt-present] presented submits " + dbgPresentedSubmits);
 		}
 		this.presentedThisSubmit = false;
 		MetalEvents.Operation commitEvent = MetalEvents.begin("commit", this.submitIndex, 0);

@@ -32,6 +32,21 @@ final class MetalSurface implements GpuSurfaceBackend {
 	 */
 	static final boolean PACE_ADAPT = Boolean.getBoolean("mcopt.metal.paceAdapt");
 	private boolean paced;
+
+	/** -Dmcopt.debug.present=true: once a second, how many presents we asked for, got a drawable for, and how many came back empty. */
+	private static final boolean DBG_PRESENT = Boolean.getBoolean("mcopt.debug.present");
+	private static long dbgCalls, dbgPresented, dbgEmpty, dbgPaced, dbgLast;
+	private void dbgPresent(long drawable) {
+		dbgCalls++;
+		if (drawable == 0) dbgEmpty++; else dbgPresented++;
+		long now = System.nanoTime();
+		if (dbgLast == 0) dbgLast = now;
+		if (now - dbgLast >= 1_000_000_000L) {
+			dbgLast = now;
+			System.out.println("[mcopt-present] calls " + dbgCalls + " drawable " + dbgPresented + " empty " + dbgEmpty
+				+ " pacedSkips " + dbgPaced);
+		}
+	}
 	private final long ctx;
 	private final MetalEncoder encoder;
 	private final long view;
@@ -67,6 +82,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 		if (mcopt.metal.rec.Rec.ON) mcopt.metal.rec.Rec.frame(this.encoder, textureView);
 		long t0 = WaitStats.ON ? System.nanoTime() : 0;
 		if (this.paced && !Native.pace(PACE_MARGIN_S)) {
+			if (DBG_PRESENT) dbgPaced++;
 			if (WaitStats.ON) WaitStats.wait(WaitStats.PACE, System.nanoTime() - t0, 0);
 			return;
 		}
@@ -84,6 +100,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 			MetalEvents.end(event);
 		}
 		if (WaitStats.ON) WaitStats.wait(WaitStats.DRAWABLE, System.nanoTime() - t1, 0);
+		if (DBG_PRESENT) dbgPresent(drawable);
 		if (drawable == 0) return; // no drawable (window hidden): skip the frame's present
 		this.encoder.presentTexture(drawable, textureView);
 		this.encoder.afterGpuFinishes(() -> Native.release(drawable));

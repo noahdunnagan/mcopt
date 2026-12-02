@@ -15,6 +15,100 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+// The Metal 4 present path is opt-in: -Dmcopt.metal4=true (Java calls mc_metal4_on before mc_create) or MCOPT_METAL4=1.
+// Its presentation and cross-queue ordering are not trustworthy enough to be the default yet; the classic in-frame path is.
+static int metal4On, metal4Off;
+void mc_metal4_on(void) { metal4On = 1; }
+void mc_metal4_off(void) { metal4Off = 1; }
+// -Dmcopt.metal4.frame=true (Java, before mc_create) or MCOPT_METAL4_FRAME=1: the backend's whole frame on Metal 4.
+static int metal4Frame;
+// The slot rotation (allocator + staging) and the frame counter are shared: the game creates command buffers from upload
+// threads too, and two threads picking the same slot corrupts both command streams (lost texture uploads -> magenta atlas).
+static os_unfair_lock m4SlotLock = OS_UNFAIR_LOCK_INIT;
+static int metal4FrameLogged;  // (guards one-shot logs from the frame path)
+// MCOPT_METAL4_LOG=1: once a second, what the frame path actually did (commits/presents/feedbacks/draws). Diagnosis only.
+static int m4probeWanted(void) { static int on = -1; if (on < 0) { const char *e = getenv("MCOPT_METAL4_READBACK"); on = e && strcmp(e, "0") != 0; } return on; }
+static long m4Frames, m4Commits, m4Presents, m4Feedbacks, m4Draws, m4Passes;
+// Diagnostic: highest binding index the game used on each table, and per-family draw counts (argument tables have a fixed
+// maximum; a bind past it is silently out of range and the draw then reads garbage).
+static int m4MaxBuf = -1, m4MaxTex = -1;
+static long m4DrawIndexed, m4DrawIndirect, m4DrawMulti;
+static long m4NilPso, m4NilEnc;  // (draws dropped: no pipeline state or no encoder)
+static int m4ClearLog;
+static int m4Log;
+// MCOPT_METAL4_READBACK=1: every N presents, copy a 32x32 centre block of the frame texture into a shared buffer and print
+// its average colour. Tells "the world never reached the frame texture" from "the present pass never wrote the drawable".
+// MCOPT_METAL4_DUMPTEX=1: once, copy the largest texture the game binds (the block atlas / GUI atlas) into a shared buffer
+// and save it as PPM in the commit feedback. Tells whether the atlas upload worked (colourful) or not (uniform).
+static id<MTLTexture> m4DumpTex[4];
+static id<MTLBuffer> m4DumpBuf[4];
+static int m4DumpPending, m4DumpCount;
+static id<MTLBuffer> m4probeBuf; /* (allocated with the first frame path present) */
+static id<MTLBuffer> m4passBuf;  /* same block, but copied from the last render pass's colour attachment */
+static id<MTLTexture> m4lastPassTarget;
+static int m4probePending;
+static int m4passPending;
+// MCOPT_METAL4_READBACK=2: dump a 512x288 block of the frame texture as PPM (uncompressed; view with any image tool).
+static int m4probeDump(void) { static int on = -1; if (on < 0) { const char *e = getenv("MCOPT_METAL4_READBACK"); on = e ? atoi(e) : 0; } return on >= 2; }
+static void m4probeDumpWrite(void) {
+	if (!m4probeBuf) return;
+	const int W = 512, H = 288;
+	const uint8_t *p = m4probeBuf.contents;
+	FILE *f = fopen("/tmp/m4-frame.ppm", "wb");
+	if (!f) return;
+	fprintf(f, "P6\n%d %d\n255\n", W, H);
+	for (int i = 0; i < W * H; i++) {
+		uint8_t rgb[3] = {p[i * 4], p[i * 4 + 1], p[i * 4 + 2]};  // (RGBA8 source)
+		fwrite(rgb, 1, 3, f);
+	}
+	fclose(f);
+}
+static void m4probeWritePPM(id<MTLBuffer> buf, const char *path, int W, int H) {
+	if (!buf) return;
+	const uint8_t *p = buf.contents;
+	FILE *f = fopen(path, "wb");
+	if (!f) return;
+	fprintf(f, "P6\n%d %d\n255\n", W, H);
+	for (int i = 0; i < W * H; i++) { uint8_t rgb[3] = {p[i * 4], p[i * 4 + 1], p[i * 4 + 2]}; fwrite(rgb, 1, 3, f); }
+	fclose(f);
+}
+static void m4probeReport(void) {
+	if (m4passPending && m4passBuf) {
+		m4passPending = 0;
+		if (m4probeDump()) m4probeWritePPM(m4passBuf, "/tmp/m4-pass.ppm", 512, 288);
+	}
+	if (!m4probePending || !m4probeBuf) return;
+	m4probePending = 0;
+	if (m4probeDump()) {
+		m4probeWritePPM(m4probeBuf, "/tmp/m4-frame.ppm", 512, 288);
+		// Prove the next copy is fresh: zero the buffer now; a dump that still has content means the copy ran again.
+		memset(m4probeBuf.contents, 0, 512 * 288 * 4);
+		if (m4Log) fprintf(stderr, "mcopt-metal4: frame dump at present %ld (passes %ld)\n", m4Presents, m4Passes);
+		return;
+	}
+	const uint8_t *p = m4probeBuf.contents;
+	uint64_t r = 0, g = 0, b = 0;
+	int rmin = 255, rmax = 0, gmin = 255, gmax = 0;
+	for (int i = 0; i < 32 * 32; i++) {
+		r += p[i * 4]; g += p[i * 4 + 1]; b += p[i * 4 + 2];
+		if (p[i * 4] < rmin) rmin = p[i * 4]; if (p[i * 4] > rmax) rmax = p[i * 4];
+		if (p[i * 4 + 1] < gmin) gmin = p[i * 4 + 1]; if (p[i * 4 + 1] > gmax) gmax = p[i * 4 + 1];
+	}
+	fprintf(stderr, "mcopt-metal4 probe: frame texture avg rgb %llu,%llu,%llu  r[%d..%d] g[%d..%d]  (uniform => a clear, spread => content)\n",
+		(unsigned long long) (r / 1024), (unsigned long long) (g / 1024), (unsigned long long) (b / 1024), rmin, rmax, gmin, gmax);
+}
+static void m4stats(void) {
+	if (!m4Log) return;
+	static double last;
+	double now = CFAbsoluteTimeGetCurrent();
+	if (now - last < 1.0) return;
+	last = now;
+	fprintf(stderr, "mcopt-metal4: frames %ld, commits %ld, presents %ld, feedbacks %ld, passes %ld, draws %ld (idx %ld ind %ld) nilPso %ld nilEnc %ld, max buf %d tex %d\n",
+		m4Frames, m4Commits, m4Presents, m4Feedbacks, m4Passes, m4Draws, m4DrawIndexed, m4DrawIndirect, m4NilPso, m4NilEnc, m4MaxBuf, m4MaxTex);
+}
+void mc_metal4_frame_on(void) { metal4Frame = 1; }
+
+
 #define FAN_PRIMITIVE 5
 #define FAN_MAX_VERTICES 65536  // vanilla fans are 10-18 vertices (sky, sunrise, debug shapes)
 
@@ -75,12 +169,77 @@ Ctx *mc_create(char *name, int nameCap, char *err, int errCap) {
 			fan[k * 3 + 1] = k + 1;
 			fan[k * 3 + 2] = k + 2;
 		}
+		// Metal 4 (macOS 26+): the drawable's copy/present pass gets its own MTL4 command buffer and argument table; the
+		// frame's command buffer signals a shared event that the MTL4 queue waits on, and signalDrawable/present hand the
+		// drawable over. MCOPT_METAL4=0 keeps the classic in-frame encode for A/B.
+		const char *m4fenv = getenv("MCOPT_METAL4_FRAME");
+		int m4frame = metal4Frame || (m4fenv && strcmp(m4fenv, "1") == 0);
+		if (m4frame && [device supportsFamily:MTLGPUFamilyMetal4]) {
+			Metal4Frame *m = &ctx->m4;
+			m->queue = [device newMTL4CommandQueue];
+			for (int i = 0; i < M4_SLOTS; i++) {
+				m->alloc[i] = [device newCommandAllocator];
+				m->bytes[i] = [device newBufferWithLength:2u << 20 options:MTLResourceStorageModeShared];
+				m->slotGroup[i] = dispatch_group_create();
+			}
+			MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor new] autorelease];
+			rd.initialCapacity = 256;
+			m->residency = [device newResidencySetWithDescriptor:rd error:&e];
+			m->enabled = m->queue && m->residency && m->alloc[0] && m->bytes[0];
+			if (m->enabled) [m->queue addResidencySet:m->residency];
+			// The split present path is the stage-1 design; with the whole frame on MTL4 the present pass lives in the
+			// frame's own command buffer, so that path stays off.
+			m4frame = m->enabled;
+		} else {
+			m4frame = 0;
+		}
+		const char *m4env = getenv("MCOPT_METAL4");
+		int m4 = !m4frame && (metal4On || (m4env && strcmp(m4env, "1") == 0));
+		if ([device supportsFamily:MTLGPUFamilyMetal4] && m4 && !metal4Off && !(m4env && strcmp(m4env, "0") == 0)) {
+			Present4 *p = &ctx->present4;
+			MTL4ArgumentTableDescriptor *ad = [[MTL4ArgumentTableDescriptor new] autorelease];
+			ad.maxBufferBindCount = 1;
+			ad.maxTextureBindCount = 1;
+			ad.maxSamplerStateBindCount = 1;
+			ad.initializeBindings = YES;
+			p->queue = [device newMTL4CommandQueue];
+			p->alloc = [device newCommandAllocator];
+			for (int i = 0; i < PRESENT_TABLES; i++) {
+				p->table[i] = [device newArgumentTableWithDescriptor:ad error:&e];
+				p->options[i] = [MTL4CommitOptions new];
+			}
+			p->event = [device newSharedEvent];
+			p->copyDone = [device newSharedEvent];
+			p->pass = [MTL4RenderPassDescriptor new];
+			p->pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			p->pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor new] autorelease];
+			rd.initialCapacity = 4;
+			p->residency = [device newResidencySetWithDescriptor:rd error:&e];
+			p->enabled = p->queue && p->alloc && p->event && p->copyDone && p->pass && p->residency;
+			for (int i = 0; i < PRESENT_TABLES; i++) p->enabled = p->enabled && p->table[i] && p->options[i];
+			if (p->enabled) [p->queue addResidencySet:p->residency];
+		}
+		printf("[mcopt] present: %s\n", ctx->present4.enabled ? "Metal 4 command queue" : "classic (in-frame) path");
+		if (m4frame) printf("[mcopt] frame: Metal 4 (command buffer/encoders/argument tables; the vanilla renderer runs, own/LOD are off)\n");
+		{ const char *lg = getenv("MCOPT_METAL4_LOG"); m4Log = m4frame && lg ? atoi(lg) : 0; }
 		strlcpy(name, device.name.UTF8String, nameCap);
 		return ctx;
 	}
 }
 
+// The handle mc_enc_commit returns: Java waits on it and releases it (mc_release) once retired. The group is what makes the
+// frame complete only after the Metal 4 copy/present command buffer that reads the frame texture and the drawable.
+@implementation MCFrameDone
+- (void) dealloc {
+	if (group) dispatch_release(group);
+	[super dealloc];
+}
+@end
+
 uint64_t mc_max_buffer_length(Ctx *ctx) { return ctx->device.maxBufferLength; }
+// 1 when the backend submits its presentation through the Metal 4 queue (the F3 driver label follows this).
+int mc_metal4(Ctx *ctx) { return ctx->present4.enabled || ctx->m4.enabled; }
 static int poolRelease(id obj);
 void mc_release(id obj) {
 	if (!poolRelease(obj)) [obj release];
@@ -454,7 +613,127 @@ void mc_enc_counters(int *out) {
 	}
 }
 
+// ---- Metal 4 frame path (etapa 2) --------------------------------------------------------------------
+// One MTL4CommandBuffer per frame. The renderer proprio is not ported yet, so this mode is entered only with the vanilla
+// renderer (Profile forces mcopt.own/lod off). Slots rotate 4 deep: an allocator being reset or a byte staging buffer
+// being rewritten while its frame is still on the GPU would corrupt command streams (the class of bug the present path hit).
+static void endRender(Enc *enc);  // (defined below)
+static void *m4bytes(Enc *enc, int length);  // (defined below)
+
+// The game allocates transient resources every frame, so the residency set would grow forever. Expire entries older than a
+// grace period comfortably beyond the frames in flight (M4_SLOTS * a few); a sweep runs every 32 frames.
+#define M4_RESIDENCY_GRACE 64
+static void m4residencySweep(Metal4Frame *m) {
+	if (m->residentCount == 0) return;
+	int w = 0;
+	for (int i = 0; i < m->residentCount; i++) {
+		if (m4Frames - m->residentFrame[i] > M4_RESIDENCY_GRACE) {
+			[m->residency removeAllocation:(id<MTLAllocation>) m->resident[i]];
+			[(id) m->resident[i] release];  // (the reference m4residentAdd took)
+		} else {
+			m->resident[w] = m->resident[i];
+			m->residentFrame[w] = m->residentFrame[i];
+			w++;
+		}
+	}
+	if (w != m->residentCount) {
+		m->residentCount = w;
+		[m->residency commit];
+	}
+}
+
+static id<MTL4CommandBuffer> m4cmd(Enc *enc) {
+	if (enc->cb4) return enc->cb4;
+	Metal4Frame *m = &enc->ctx->m4;
+	if ((m4Frames & 31) == 0) m4residencySweep(m);
+	// Pick a slot whose previous command buffer finished (feedback fired). At 900 fps the GPU can be more than M4_SLOTS
+	// frames behind; resetting a busy slot's allocator corrupts its command stream and that frame's draws vanish.
+	os_unfair_lock_lock(&m4SlotLock);
+	m4Frames++;
+	int slot = -1;
+	for (int t = 0; t < M4_SLOTS; t++) {
+		int candidate = (m->slot + t) % M4_SLOTS;
+		if (dispatch_group_wait(m->slotGroup[candidate], DISPATCH_TIME_NOW) == 0) { slot = candidate; break; }
+	}
+	if (slot < 0) {  // every slot is in flight (pathological): wait for the oldest one
+		slot = m->slot;
+		m->slot = (slot + 1) % M4_SLOTS;
+		os_unfair_lock_unlock(&m4SlotLock);
+		dispatch_group_wait(m->slotGroup[slot], DISPATCH_TIME_FOREVER);
+		os_unfair_lock_lock(&m4SlotLock);
+	}
+	else m->slot = (slot + 1) % M4_SLOTS;
+	os_unfair_lock_unlock(&m4SlotLock);
+	enc->m4slot = slot;
+	[m->alloc[slot] reset];
+	enc->cb4 = [enc->ctx->device newCommandBuffer];
+	[enc->cb4 beginCommandBufferWithAllocator:m->alloc[enc->m4slot]];
+	[enc->cb4 useResidencySet:m->residency];
+	enc->bytesOffset = 0;
+	return enc->cb4;
+}
+
+// Metal 4 residency is explicit: every resource reached by address/argument table (and every attachment) must be in the set.
+// The game uploads textures from worker threads (atlas stitching), so the set and its cache are serialized.
+static os_unfair_lock m4ResidencyLock = OS_UNFAIR_LOCK_INIT;
+// (lock held)
+static void m4residentAdd(Metal4Frame *m, id resource) {
+	if (!resource) return;
+	for (int i = 0; i < m->residentCount; i++) {
+		if (m->resident[i] == (id) resource) { m->residentFrame[i] = m4Frames; return; }  // (age refreshes on every use)
+	}
+	if (m->residentCount >= (int) (sizeof m->resident / sizeof m->resident[0])) {
+		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: residency set full (%d resources); new resources are NOT resident\n", m->residentCount);
+		return;
+	}
+	// Metal 4 does not retain resources that a command buffer reaches through an argument table or a GPU address: the app
+	// must keep them alive until the work finishes. The classic path's command buffer did that for us. Hold a reference
+	// here and drop it when the sweep expires the entry (M4_RESIDENCY_GRACE frames after its last use).
+	[resource retain];
+	m->resident[m->residentCount] = (id) resource;
+	m->residentFrame[m->residentCount] = m4Frames;
+	m->residentCount++;
+	if (m4Log && (m->residentCount % 4096) == 0) fprintf(stderr, "mcopt-metal4: residency %d resources\n", m->residentCount);
+	[m->residency addAllocation:(id<MTLAllocation>) resource];
+}
+
+static void m4resident(Enc *enc, id resource) {
+	Metal4Frame *m = &enc->ctx->m4;
+	if (!resource) return;
+	os_unfair_lock_lock(&m4ResidencyLock);
+	m4residentAdd(m, resource);
+	// A texture view's parent must be resident too (the view itself is not the allocation the GPU reads).
+	if ([(id) resource conformsToProtocol:@protocol(MTLTexture)]) {
+		id<MTLTexture> parent = [(id<MTLTexture>) resource parentTexture];
+		if (parent) m4residentAdd(m, parent);
+	}
+	[m->residency commit];
+	os_unfair_lock_unlock(&m4ResidencyLock);
+}
+
+static void endBlit4(Enc *enc) {
+	if (enc->blit4) {
+		[enc->blit4 endEncoding];
+		[enc->blit4 release];
+		enc->blit4 = nil;
+	}
+}
+
+static id<MTL4ComputeCommandEncoder> m4blit(Enc *enc) {
+	if (!enc->blit4) {
+		endRender(enc);
+		@autoreleasepool {
+			enc->blit4 = [[m4cmd(enc) computeCommandEncoder] retain];
+		}
+	}
+	return enc->blit4;
+}
+
 static id<MTLCommandBuffer> cmd(Enc *enc) {
+	if (enc->ctx->m4.enabled) {  // (every frame-path call site branches before here; this is the defensive path)
+		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: classic command buffer requested on the MTL4 path (nil)\n");
+		return nil;
+	}
 	if (!enc->cmd && enc->cpuNextPending) {  // opt-in (cmdAhead): the buffer made after the last commit
 		dispatch_semaphore_wait(enc->cpuNextReady, DISPATCH_TIME_FOREVER);
 		enc->cpuNextPending = 0;
@@ -465,12 +744,25 @@ static id<MTLCommandBuffer> cmd(Enc *enc) {
 		@autoreleasepool {
 			enc->cmd = [[enc->ctx->queue commandBuffer] retain];
 			encCounters[0]++;
+			Present4 *p4 = &enc->ctx->present4;
+			// The previous copy reads the frame texture this one is about to write: wait for it, unless it already finished.
+			// The GPU-side wait is kept, but a classic command buffer waiting on an event signalled by an MTL4 queue is not
+			// something to rely on (that interop is what the remaining garbage frames pointed at), so the render thread also
+			// waits for the value here. 250 ms, so a lost feedback can never wedge the frame loop.
+			if (p4->enabled && p4->copyValue) {
+				[p4->copyDone waitUntilSignaledValue:p4->copyValue timeoutMS:250];
+				if (p4->copyDone.signaledValue < p4->copyValue) { /* keep going: never wedge the frame loop */ }
+			}
 		}
 	}
 	return enc->cmd;
 }
 
 static void endBlit(Enc *enc) {
+	if (enc->ctx->m4.enabled) {
+		endBlit4(enc);
+		return;
+	}
 	if (enc->blit) {
 		[enc->blit endEncoding];
 		[enc->blit release];
@@ -771,6 +1063,8 @@ void mc_gpucount_label(const char *name) { snprintf(gcLabel, sizeof gcLabel, "%s
 
 void mc_gpucount_enable(const char *path, int every, int groups) {
 	if (gcOn) return;
+	// (measurement only; the counting proxy wraps MTLRenderCommandEncoder, so it is unavailable on the MTL4 frame path)
+
 	gcEvery = every > 0 ? every : 1;
 	gcGroups = groups;
 	gcOut = fopen(path && *path ? path : "gpucount.jsonl", "a");
@@ -782,6 +1076,23 @@ void mc_gpucount_enable(const char *path, int every, int groups) {
 // ---- end of GPU counting ---------------------------------------------------------------------------------------------------
 
 static void endRender(Enc *enc) {
+	if (enc->ctx->m4.enabled) {
+		if (!enc->r4) return;
+		for (int i = 0; i < enc->colorCount; i++) {
+			if (enc->colors[i]) [enc->r4 setColorStoreAction:(enc->dead >> i & 1) || enc->colors[i].storageMode == MTLStorageModeMemoryless
+				? MTLStoreActionDontCare : MTLStoreActionStore atIndex:i];
+		}
+		if (m4Log >= 2) fprintf(stderr, "mcopt-metal4 end pass: color0 %p store %s dead 0x%x depth %p store %s\n",
+			(void *) (enc->colorCount ? enc->colors[0] : nil),
+			(enc->colorCount && enc->colors[0] && !((enc->dead & 1) || enc->colors[0].storageMode == MTLStorageModeMemoryless)) ? "store" : "dontcare",
+			(unsigned) enc->dead, (void *) enc->depth, (enc->depth && !(enc->dead & DEAD_DEPTH)) ? "store" : "dontcare");
+		if (enc->depth) [enc->r4 setDepthStoreAction:(enc->dead & DEAD_DEPTH) ? MTLStoreActionDontCare : MTLStoreActionStore];
+		[enc->r4 endEncoding];
+		[enc->r4 release];
+		enc->r4 = nil;
+		enc->dead = 0;
+		return;
+	}
 	if (!enc->render) return;
 	if (rpLog) {
 		printf("mcopt-metal rp end #%d\n", enc->renderSerial);
@@ -818,6 +1129,10 @@ void mc_discard(Enc *enc, id<MTLTexture> texture) {
 }
 
 static id<MTLBlitCommandEncoder> blit(Enc *enc) {
+	if (enc->ctx->m4.enabled) {  // every blit call site branches to m4blit() first; this is the defensive path
+		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: classic blit requested on the MTL4 frame path (ignored)\n");
+		return nil;
+	}
 	if (!enc->blit) {
 		encCounters[2]++;
 		endRender(enc);
@@ -835,6 +1150,7 @@ id<MTLBlitCommandEncoder> mc_blit(Enc *enc) { return blit(enc); }
 id<MTLCommandBuffer> mc_frame_cmd(Enc *enc) {
 	endBlit(enc);
 	endRender(enc);
+	if (enc->ctx->m4.enabled) return nil;  // the in-engine recorder (opt-in) is classic-only; see docs/metal4-api-inventory.md
 	return cmd(enc);
 }
 
@@ -860,6 +1176,7 @@ int mc_last_compute_group(void) {
 }
 
 id<MTLComputeCommandEncoder> mc_profiled_compute(Enc *enc, id<MTLCommandBuffer> c, MTLDispatchType type) {
+	if (enc->ctx->m4.enabled) return nil;  // (renderer proprio/rec: ported in stage 3)
 	@autoreleasepool {
 		lastComputeGroup = -1;
 		if (enc->samples && enc->sampleCount + 4 <= (int) enc->samples.sampleCount) {
@@ -885,6 +1202,7 @@ id<MTLComputeCommandEncoder> mc_profiled_compute(Enc *enc, id<MTLCommandBuffer> 
 
 // A blit encoder on c, timestamped like mc_profiled_compute when the encoder log is on (kind 'B'). Retained: the caller releases it.
 id<MTLBlitCommandEncoder> mc_profiled_blit(Enc *enc, id<MTLCommandBuffer> c) {
+	if (enc->ctx->m4.enabled) return nil;
 	@autoreleasepool {
 		if (enc->samples && enc->sampleCount + 4 <= (int) enc->samples.sampleCount) {
 			MTLBlitPassDescriptor *d = [MTLBlitPassDescriptor blitPassDescriptor];
@@ -943,10 +1261,163 @@ void mc_pre_fill(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, uint64_t lengt
 }
 
 static void pqSubmit(void);
+static void paceWatch(id<CAMetalDrawable> drawable);
+static _Atomic double gpuLatency;  // encode-to-GPU-done of presented frames (the pacer's lead); sampled on both present paths
 
-// Commits everything recorded so far (the pre command buffer first). Returns the retained main command buffer so Java can
-// wait on it (frame pacing, fences); it completes after the pre one.
-id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
+// Metal 4: encodes the drawable copy/present pass into its own command buffer, after the frame's own commit, and presents.
+// The frame's command buffer encoded a signal of present4.event; the MTL4 queue waits on it, so the copy samples the frame
+// only after it is finished. The copy source is a frame texture the backend owns; the residency set keeps it resident (a
+// new one, after a resize or reload, is added on first use).
+static void present4Submit(Enc *enc, MCFrameDone *done) {
+	Present4 *p = &enc->ctx->present4;
+	id<CAMetalDrawable> d = enc->presentDrawable;
+	id<MTLTexture> src = enc->presentSrc;
+	enc->presentDrawable = nil;
+	enc->presentSrc = nil;  // (released below, after the copy was encoded)
+	enc->presentPending = 0;
+	if (!d) {
+		dispatch_group_leave(done->group);  // entered by mc_enc_commit for this copy buffer
+		[(id) src release];
+		return;
+	}
+	@autoreleasepool {
+		if (src && p->residentSrc != src) {
+			[p->residency addAllocation:src];
+			[p->residency commit];
+			p->residentSrc = src;
+		}
+		if (p->residentDst != d.texture) {  // the drawable the copy renders into
+			[p->residency addAllocation:(id<MTLAllocation>) d.texture];
+			[p->residency commit];
+			p->residentDst = d.texture;
+		}
+		int k = p->next++ & (PRESENT_TABLES - 1);  // four deep: no waiting, and a table is rewritten only after 4 presents
+		[p->table[k] setTexture:src.gpuResourceID atIndex:0];
+		[p->table[k] setSamplerState:enc->ctx->presentSampler.gpuResourceID atIndex:0];
+		p->pass.colorAttachments[0].texture = d.texture;
+		p->pass.renderTargetWidth = d.texture.width;
+		p->pass.renderTargetHeight = d.texture.height;
+		[p->alloc reset];  // MTL4CommandAllocator's contract: reusable once the command buffer ended
+		id<MTL4CommandBuffer> cb = [enc->ctx->device newCommandBuffer];
+		[cb beginCommandBufferWithAllocator:p->alloc];
+		[cb useResidencySet:p->residency];
+		[p->queue waitForEvent:p->event value:p->value];
+		id<MTL4RenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:p->pass];
+		[r setRenderPipelineState:enc->ctx->present];
+		[r setArgumentTable:p->table[k] atStages:MTLRenderStageFragment];
+		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[r endEncoding];
+		[cb endCommandBuffer];
+		double encodedAt = enc->presentEncodedAt;
+		[p->options[k] addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+			gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1;
+			dispatch_group_leave(done->group);
+			// Present only once the GPU wrote the drawable: with the classic presentDrawable the presentation is scheduled
+			// for the command buffer's completion, but MTLDrawable's present is not. Presenting right after the commit let
+			// the compositor show a half-written drawable (garbage regions). Then drop the retains this copy held.
+			[d present];
+			[(id) src release];
+			[d release];
+			[cb release];
+		}];
+		[p->queue commit:&cb count:1 options:p->options[k]];
+		p->copyValue++;
+		[p->queue signalEvent:p->copyDone value:p->copyValue];  // the next frame's command buffer waits on this
+		[p->queue signalDrawable:d];
+	}
+	paceWatch(d);
+}
+
+// Commits everything recorded so far (the pre command buffer first). Returns the frame's completion handle (FrameDone) so
+// Java can wait on it (frame pacing, fences, drawable release): it is done when the frame's command buffer AND, on the Metal
+// 4 present path, the copy/present command buffer after it have both finished. Without that, the game reuses the frame
+// texture and the drawable while the copy still reads them (the vsync-off corruption).
+void *mc_enc_commit(Enc *enc) {
+	if (enc->ctx->m4.enabled) {
+		endBlit(enc);
+		endRender(enc);
+		MCFrameDone *done = [[MCFrameDone alloc] init];
+		done->group = dispatch_group_create();
+		dispatch_group_enter(done->group);
+		id<MTL4CommandBuffer> cb = enc->cb4;
+		enc->cb4 = nil;
+		if (!cb) {
+			dispatch_group_leave(done->group);  // nothing was recorded this frame
+			return done;
+		}
+		if (m4Log) fprintf(stderr, "mcopt-metal4: commit cb %p (present %d)\n", (void *) cb, enc->presentDrawable ? 1 : 0);
+		if (getenv("MCOPT_METAL4_DUMPTEX") && m4DumpCount > 0 && m4DumpCount <= 4) {
+			fprintf(stderr, "mcopt-metal4: dump encode at commit (%d textures)\n", m4DumpCount);
+			id<MTL4ComputeCommandEncoder> c = nil;
+			for (int i = 0; i < m4DumpCount; i++) {
+				id<MTLTexture> t = m4DumpTex[i];
+				NSUInteger w = t.width, h = t.height;
+				if (w * h > 4096 * 4096) continue;
+				if (!m4DumpBuf[i]) m4DumpBuf[i] = [enc->ctx->device newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+				if (m4DumpBuf[i].length < w * h * 4) continue;
+				m4resident(enc, m4DumpBuf[i]);
+				@autoreleasepool {
+					if (!c) c = [cb computeCommandEncoder];  // (enc->cb4 is already nil here: the commit took it)
+					[c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+						sourceSize:MTLSizeMake(w, h, 1) toBuffer:m4DumpBuf[i] destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+				}
+			}
+			if (c) { [c endEncoding]; m4DumpPending = 1; }
+		}
+		[cb endCommandBuffer];
+		Metal4Frame *m = &enc->ctx->m4;
+		id<CAMetalDrawable> d = enc->presentDrawable;
+		id<MTLTexture> src = enc->presentSrc;
+		enc->presentDrawable = nil;
+		enc->presentSrc = nil;
+		dispatch_group_enter(m->slotGroup[enc->m4slot]);
+		int commitSlot = enc->m4slot;
+		int deferPresent = getenv("MCOPT_METAL4_PRESENT_DEFER") != NULL;
+		MTL4CommitOptions *opts = [MTL4CommitOptions new];
+		[opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+			dispatch_group_leave(m->slotGroup[commitSlot]);
+			if (deferPresent && d) [d present];  // (alternative to the immediate present below; the drawable was signalled)
+			m4Feedbacks++;
+			m4probeReport();
+			if (m4DumpPending) {
+				m4DumpPending = 0;
+				fprintf(stderr, "mcopt-metal4: dump write in feedback\n");
+				for (int i = 0; i < m4DumpCount && i < 4; i++) {
+					id<MTLTexture> t = m4DumpTex[i];
+					NSUInteger w = t.width, h = t.height;
+					const uint8_t *p = m4DumpBuf[i].contents;
+					char path[64];
+					snprintf(path, sizeof path, "/tmp/m4-tex-%d.ppm", i);
+					FILE *f = fopen(path, "wb");
+					if (!f) continue;
+					fprintf(f, "P6\n%lu %lu\n255\n", (unsigned long) w, (unsigned long) h);
+					for (NSUInteger k = 0; k < w * h; k++) { uint8_t rgb[3] = {p[k * 4], p[k * 4 + 1], p[k * 4 + 2]}; fwrite(rgb, 1, 3, f); }
+					fclose(f);
+					fprintf(stderr, "mcopt-metal4: texture %d dump %lux%lu (fmt %lu) -> %s\n", i, (unsigned long) w, (unsigned long) h,
+						(unsigned long) t.pixelFormat, path);
+				}
+			}
+			m4stats();
+			done->start = fb.GPUStartTime;
+			done->end = fb.GPUEndTime;
+			dispatch_group_leave(done->group);
+			[(id) src release];
+			if (d) [d release];
+			[cb release];
+			[opts release];
+		}];
+		m4Commits++;
+		[m->queue commit:&cb count:1 options:opts];
+		if (d) {
+			// Metal 4's documented order: commit the command buffers that write the drawable, signal it, then present.
+			// Presenting from the commit feedback (the stage-1 workaround) left the window un-updated, and signalling
+			// without a prior present path crashed inside QuartzCore.
+			[m->queue signalDrawable:d];
+			if (!deferPresent) [d present];
+		}
+		enc->bytesOffset = 0;
+		return done;
+	}
 	double t = 0;
 	long n = 0;
 	uint64_t big = 0, preBytes = 0, mainBytes = 0;
@@ -967,9 +1438,24 @@ id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
 	}
 	endBlit(enc);
 	endRender(enc);
+	MCFrameDone *done = [[MCFrameDone alloc] init];
+	done->group = dispatch_group_create();
+	int copy = enc->presentPending && enc->ctx->present4.enabled;
+	dispatch_group_enter(done->group);
+	if (copy) dispatch_group_enter(done->group);
 	id<MTLCommandBuffer> c = cmd(enc);
 	if (diagOn) [c addCompletedHandler:^(id<MTLCommandBuffer> cb) { diagReport("main", n, t, big, mainBytes, cb); }];
+	[c addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+		done->start = cb.GPUStartTime;
+		done->end = cb.GPUEndTime;
+		dispatch_group_leave(done->group);
+	}];
+	if (copy) {  // Metal 4: the copy/present pass runs on its own command buffer, after this one
+		enc->ctx->present4.value++;
+		[c encodeSignalEvent:enc->ctx->present4.event value:enc->ctx->present4.value];
+	}
 	[c commit];
+	if (copy) present4Submit(enc, done);
 	if (gcOn) {  // -Dmcopt.metal.gpuCount: the next frame's encoders get a new record and frame index
 		gcFrame++;
 		[gcCurrent release];
@@ -988,16 +1474,22 @@ id<MTLCommandBuffer> mc_enc_commit(Enc *enc) {
 		});
 	}
 	pqSubmit();  // -Dmcopt.metal.presentQueue: the present this frame encoded (nothing without the flag)
-	return c;
+	return done;
 }
 
-void mc_cmd_wait(id<MTLCommandBuffer> c) { [c waitUntilCompleted]; }
-int mc_cmd_done(id<MTLCommandBuffer> c) { return c.status >= MTLCommandBufferStatusCompleted; }
+void mc_cmd_wait(void *h) { MCFrameDone *d = h; dispatch_group_wait(d->group, DISPATCH_TIME_FOREVER); }
+int mc_cmd_done(void *h) { MCFrameDone *d = h; return dispatch_group_wait(d->group, DISPATCH_TIME_NOW) == 0; }
 // Nothing recorded since the last commit: no command buffer open (-Dmcopt.cpu.fence).
-int mc_enc_empty(Enc *enc) { return enc->cmd == nil && enc->pre == nil; }
-double mc_cmd_gpu_us(id<MTLCommandBuffer> c) { return (c.GPUEndTime - c.GPUStartTime) * 1e6; }
-double mc_cmd_gpu_end(id<MTLCommandBuffer> c) { return c.GPUEndTime; }
-double mc_cmd_gpu_start(id<MTLCommandBuffer> c) { return c.GPUStartTime; }
+int mc_enc_empty(Enc *enc) {
+	// "nothing recorded since the last commit" -> no command buffer (classic or Metal 4) and no open encoder. Without the
+	// Metal 4 fields this returned true on every frame of the Metal 4 path, which breaks the game's fence bookkeeping
+	// (it then reuses a stale fence index and uploads stop being ordered).
+	return enc->cmd == nil && enc->pre == nil && enc->cb4 == nil && enc->render == nil && enc->r4 == nil
+		&& enc->blit == nil && enc->blit4 == nil;
+}
+double mc_cmd_gpu_us(void *h) { MCFrameDone *d = h; return (d->end - d->start) * 1e6; }  // (the frame's, not the copy's)
+double mc_cmd_gpu_end(void *h) { MCFrameDone *d = h; return d->end; }
+double mc_cmd_gpu_start(void *h) { MCFrameDone *d = h; return d->start; }
 double mc_host_seconds(void) { return CACurrentMediaTime(); }
 // Opt-in cadence probe. Fixed storage; callbacks never enter Java. Callback time is NOT scanout time.
 #define CADENCE_CAPACITY 1048576
@@ -1105,26 +1597,64 @@ void mc_profile_labels(Enc *enc, char *out, int stride, int max) {
 
 void mc_blit_buffer(Enc *enc, id<MTLBuffer> src, uint64_t srcOffset, id<MTLBuffer> dst, uint64_t dstOffset, uint64_t size) {
 	if (diagOn) diagMainBytes += size;
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, src);
+		m4resident(enc, dst);
+		[m4blit(enc) copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
+		return;
+	}
 	[blit(enc) copyFromBuffer:src sourceOffset:srcOffset toBuffer:dst destinationOffset:dstOffset size:size];
 }
 
 void mc_blit_fill(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, uint64_t length, int value) {
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, buffer);
+		[m4blit(enc) fillBuffer:buffer range:NSMakeRange(offset, length) value:(uint8_t) value];
+		return;
+	}
 	[blit(enc) fillBuffer:buffer range:NSMakeRange(offset, length) value:(uint8_t) value];
 }
 
+// MCOPT_BLITLOG=1: how many texture writes the backend is handed (writeToTexture -> this), and their pixel count.
+static long texWriteCalls, texWritePixels;
 void mc_blit_buffer_to_texture(Enc *enc, id<MTLBuffer> src, uint64_t offset, int bytesPerRow, int bytesPerImage,
 	id<MTLTexture> dst, int slice, int mip, int x, int y, int w, int h) {
+	texWriteCalls++;
+	texWritePixels += (long) w * h;
+	if (getenv("MCOPT_BLITLOG") && (texWriteCalls % 1000) == 0)
+		fprintf(stderr, "mcopt-blitlog %s: texture writes %ld, pixels %ld\n", enc->ctx->m4.enabled ? "m4" : "classic", texWriteCalls, texWritePixels);
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, src);
+		m4resident(enc, dst);
+		[m4blit(enc) copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:bytesPerRow sourceBytesPerImage:bytesPerImage
+			sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:slice destinationLevel:mip destinationOrigin:MTLOriginMake(x, y, 0)];
+		return;
+	}
 	[blit(enc) copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:bytesPerRow sourceBytesPerImage:bytesPerImage
 		sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:slice destinationLevel:mip destinationOrigin:MTLOriginMake(x, y, 0)];
 }
 
 void mc_blit_texture_to_buffer(Enc *enc, id<MTLTexture> src, int mip, int x, int y, int w, int h,
 	id<MTLBuffer> dst, uint64_t offset, int bytesPerRow) {
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, src);
+		m4resident(enc, dst);
+		[m4blit(enc) copyFromTexture:src sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(w, h, 1)
+			toBuffer:dst destinationOffset:offset destinationBytesPerRow:bytesPerRow destinationBytesPerImage:(NSUInteger) bytesPerRow * h];
+		return;
+	}
 	[blit(enc) copyFromTexture:src sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(w, h, 1)
 		toBuffer:dst destinationOffset:offset destinationBytesPerRow:bytesPerRow destinationBytesPerImage:(NSUInteger) bytesPerRow * h];
 }
 
 void mc_blit_texture_to_texture(Enc *enc, id<MTLTexture> src, id<MTLTexture> dst, int mip, int dx, int dy, int sx, int sy, int w, int h) {
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, src);
+		m4resident(enc, dst);
+		[m4blit(enc) copyFromTexture:src sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
+			toTexture:dst destinationSlice:0 destinationLevel:mip destinationOrigin:MTLOriginMake(dx, dy, 0)];
+		return;
+	}
 	[blit(enc) copyFromTexture:src sourceSlice:0 sourceLevel:mip sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
 		toTexture:dst destinationSlice:0 destinationLevel:mip destinationOrigin:MTLOriginMake(dx, dy, 0)];
 }
@@ -1356,8 +1886,156 @@ static MTLRenderPassDescriptor *keptPass(Enc *enc, int count, id<MTLTexture> con
  * Returns 0 when it opened a new encoder, 1 when the pass continues the open one (same attachments, nothing to clear),
  * 2 when it continues it after clearing depth in place.
  */
+// Metal 4: builds a MTL4RenderPassDescriptor with the same attachment/load/store semantics and opens the MTL4 encoder with
+// the two argument tables already set. There is no in-place depth clear shortcut here: the pass is rebuilt, which is exact.
+// MCOPT_BINDLOG=1: the clear colours of the first render passes (both paths), to compare them 1:1.
+static void clearlog(const char *path, int count, id<MTLTexture> const *colors, const float *clears, id<MTLTexture> depth) {
+	if (!getenv("MCOPT_BINDLOG") || m4ClearLog >= 40) return;
+	for (int i = 0; i < count; i++) {
+		if (!colors[i] || clears[i * 5] == 0) continue;
+		m4ClearLog++;
+		const float *c = clears + i * 5;
+		fprintf(stderr, "mcopt-clearlog %s: #%d mode %g color %.4f %.4f %.4f %.4f target %lux%lu depth %s\n", path, m4ClearLog,
+			c[0], c[1], c[2], c[3], c[4], (unsigned long) colors[i].width, (unsigned long) colors[i].height, depth ? "yes" : "no");
+	}
+}
+
+// (test draw: the clear pipeline for one colour format, no depth attachment)
+static id<MTLRenderPipelineState> ctxTestPso(Ctx *ctx, MTLPixelFormat fmt) {
+	MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+	pd.vertexFunction = [[ctx->builtins newFunctionWithName:@"clear_vs"] autorelease];
+	pd.fragmentFunction = [[ctx->builtins newFunctionWithName:@"clear_fs"] autorelease];
+	pd.colorAttachments[0].pixelFormat = fmt;
+	return [ctx->device newRenderPipelineStateWithDescriptor:pd error:nil];
+}
+
+static id<MTLRenderPipelineState> ctxTestPsoDepth(Ctx *ctx, MTLPixelFormat fmt, MTLPixelFormat depthFmt) {
+	MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+	pd.vertexFunction = [[ctx->builtins newFunctionWithName:@"clear_vs"] autorelease];
+	pd.fragmentFunction = [[ctx->builtins newFunctionWithName:@"clear_fs"] autorelease];
+	pd.colorAttachments[0].pixelFormat = fmt;
+	pd.depthAttachmentPixelFormat = depthFmt;
+	return [ctx->device newRenderPipelineStateWithDescriptor:pd error:nil];
+}
+
+static void m4tables(Enc *enc) {
+	MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+	ad.maxBufferBindCount = 31;   // (vanilla's highest binding index + headroom)
+	ad.maxTextureBindCount = 32;
+	ad.maxSamplerStateBindCount = 16;
+	ad.initializeBindings = YES;  // unbound slots read nil instead of whatever was there
+	enc->vt4 = [enc->ctx->device newArgumentTableWithDescriptor:ad error:nil];
+	enc->ft4 = [enc->ctx->device newArgumentTableWithDescriptor:ad error:nil];
+	[ad release];
+}
+
+static int m4RenderBegin(Enc *enc, int count, id<MTLTexture> const *colors, const float *clears,
+	id<MTLTexture> depth, int clearDepth, float depthValue, int width, int height) {
+	endBlit4(enc);
+	endRender(enc);
+	clearlog("m4", count, colors, clears, depth);
+	enc->colorCount = count;
+	memcpy(enc->colors, colors, sizeof(id) * count);
+	enc->depth = depth;
+	@autoreleasepool {
+		MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+		for (int i = 0; i < count; i++) {
+			if (!colors[i]) continue;
+			rp.colorAttachments[i].texture = colors[i];
+			const float *cl = clears + i * 5;
+			rp.colorAttachments[i].loadAction = cl[0] == 2 ? MTLLoadActionDontCare : cl[0] != 0 ? MTLLoadActionClear : MTLLoadActionLoad;
+			if (rp.colorAttachments[i].loadAction == MTLLoadActionLoad && colors[i].storageMode == MTLStorageModeMemoryless) rp.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+			rp.colorAttachments[i].clearColor = MTLClearColorMake(cl[1], cl[2], cl[3], cl[4]);
+			rp.colorAttachments[i].storeAction = MTLStoreActionUnknown;  // decided in endRender
+			m4resident(enc, colors[i]);
+		}
+		if (depth) {
+			rp.depthAttachment.texture = depth;
+			rp.depthAttachment.loadAction = clearDepth ? MTLLoadActionClear : MTLLoadActionLoad;
+			rp.depthAttachment.clearDepth = depthValue;
+			rp.depthAttachment.storeAction = MTLStoreActionUnknown;
+			m4resident(enc, depth);
+		}
+		if (count == 0 && !depth) {
+			rp.renderTargetWidth = width;
+			rp.renderTargetHeight = height;
+			rp.defaultRasterSampleCount = 1;
+		}
+		enc->width = width;
+		enc->height = height;
+		if (!enc->vt4) m4tables(enc);
+		enc->r4 = [[m4cmd(enc) renderCommandEncoderWithDescriptor:rp] retain];
+		[rp release];
+		// The classic encoder never sets a viewport: Metal defaults it to the render target. Mirror that exactly (the
+		// width/height arguments are the pass's own sizes, 0 or a different scale on several passes; a small viewport would
+		// clip every draw).
+		{
+			id<MTLTexture> t0 = nil;
+			for (int i = 0; i < count && !t0; i++) t0 = colors[i];
+			if (!t0) t0 = depth;
+			if (t0) {
+				if (m4Log >= 2 && ((int) t0.width != width || (int) t0.height != height))
+					fprintf(stderr, "mcopt-metal4: pass args %dx%d vs target %lux%lu (using the target)\n", width, height,
+						(unsigned long) t0.width, (unsigned long) t0.height);
+				width = (int) t0.width; height = (int) t0.height;
+			}
+		}
+		if (!enc->r4) { fprintf(stderr, "mcopt-metal4: no render encoder for pass %dx%d\n", width, height); return 0; }
+		m4Passes++;
+		if (count > 0 && colors[0]) m4lastPassTarget = colors[0];
+		if (m4Log >= 2) {
+			id<MTLTexture> tc = nil;
+			for (int i = 0; i < count && !tc; i++) tc = colors[i];
+			fprintf(stderr, "mcopt-metal4 pass #%ld: color %p %lux%lu fmt %lu depth %p load0 %d count %d\n", m4Passes,
+				(void *) tc, (unsigned long) (tc ? tc.width : 0), (unsigned long) (tc ? tc.height : 0),
+				(unsigned long) (tc ? tc.pixelFormat : 0), (void *) depth, count ? (int) (clears[0]) : -1, count);
+		}
+		[enc->r4 setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+		[enc->r4 setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+		[enc->r4 setViewport:(MTLViewport) {0, 0, width, height, 0, 1}];
+		// A Metal 4 render encoder does not default its scissor to the render target (a zero-sided scissor clips every draw:
+		// the drawable then presents uninitialized memory, the magenta/garbage frames).
+		[enc->r4 setScissorRect:(MTLScissorRect) {0, 0, width, height}];
+		[enc->r4 setFrontFacingWinding:MTLWindingClockwise];
+		// MCOPT_METAL4_TESTDRAW=2: a solid blue full-screen triangle right after the clear of every pass with a depth
+		// attachment (the world passes). Blue there proves draws work in depth passes; the game's own draws then fail
+		// specifically (bindings/pipeline), not the encoder.
+		if (depth && count > 0 && enc->colors[0]) {
+			const char *td = getenv("MCOPT_METAL4_TESTDRAW");
+			if (td && td[0] == '2') {
+				static id<MTLRenderPipelineState> testPso2;
+				static MTLPixelFormat tf1, tf2;
+				if (!testPso2 || tf1 != enc->colors[0].pixelFormat || tf2 != depth.pixelFormat) {
+					tf1 = enc->colors[0].pixelFormat; tf2 = depth.pixelFormat;
+					testPso2 = ctxTestPsoDepth(enc->ctx, tf1, tf2);
+				}
+				if (testPso2) {
+					struct { float color[4]; float depth; float pad[3]; } c = {{0, 0, 1, 1}, 0, {0}};
+					void *p = m4bytes(enc, sizeof c);
+					if (p) {
+						memcpy(p, &c, sizeof c);
+						uint64_t addr = enc->ctx->m4.bytes[enc->m4slot].gpuAddress + ((uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents);
+						[enc->vt4 setAddress:addr atIndex:0];
+						[enc->ft4 setAddress:addr atIndex:0];
+					}
+					[enc->r4 setRenderPipelineState:testPso2];
+					[enc->r4 setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+					[enc->r4 setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+					[enc->r4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+			}
+		}
+		enc->tlDepthCleared = depth && clearDepth;
+		enc->tlDepthClearValue = depthValue;
+		enc->tlDepthWritten = 0;
+		enc->renderSerial++;
+	}
+	return 0;
+}
+
 int mc_render_begin(Enc *enc, int count, id<MTLTexture> const *colors, const float *clears,
 	id<MTLTexture> depth, int clearDepth, float depthValue, int width, int height) {
+	if (enc->ctx->m4.enabled) return m4RenderBegin(enc, count, colors, clears, depth, clearDepth, depthValue, width, height);
 	endBlit(enc);
 	if (sameTargets(enc, count, colors, clears, depth)) {
 		if (!clearDepth) return 1;
@@ -1365,6 +2043,7 @@ int mc_render_begin(Enc *enc, int count, id<MTLTexture> const *colors, const flo
 		return 2;
 	}
 	endRender(enc);
+	clearlog("classic", count, colors, clears, depth);
 	enc->colorCount = count;
 	memcpy(enc->colors, colors, sizeof(id) * count);
 	enc->depth = depth;
@@ -1414,7 +2093,8 @@ static id<MTLTexture> ptTexture(Ctx *ctx, MTLPixelFormat format, int w, int h, i
 	return [ctx->device newTextureWithDescriptor:d];
 }
 void mc_pass_test(Enc *enc, int n, int mode) {
-	if (n <= 0) return;
+	if (n <= 0 || enc->ctx->m4.enabled) return;  // measurement-only, classic path
+
 	if (n > 8) n = 8;
 	Ctx *ctx = enc->ctx;
 	@autoreleasepool {
@@ -1475,6 +2155,7 @@ void mc_pass_test(Enc *enc, int n, int mode) {
 // then reopens the pass on the same attachments with their contents loaded back. The reopened encoder has no state but the
 // viewport and winding: the caller rebinds the rest.
 id<MTLComputeCommandEncoder> mc_render_suspend(Enc *enc) {
+	if (enc->ctx->m4.enabled) return nil;  // (renderer proprio: stage 3)
 	if (rpLog) printf("mcopt-metal rp suspend (a split: compute between the pass's encoders)\n");
 	endRender(enc);
 	endBlit(enc);  // MetalTerrain's held arena copies, recorded just before
@@ -1501,8 +2182,47 @@ void mc_render_resume(Enc *enc, id<MTLComputeCommandEncoder> compute) {
 	}
 }
 
+// Metal 4 has no setVertexBytes/setFragmentBytes: the block goes into the frame slot's staging buffer and the argument
+// tables get its address. 256-byte aligned; 2 MiB a slot a frame (vanilla's uniform blocks are tiny).
+// The working microbench (tools/metal4_bench.m) binds its resources and *then* sets the argument table, and it renders
+// identical pixels. The backend sets the table once per pass, before the game's binds. Metal documents the snapshot as
+// happening when a draw is encoded, but this is the one ordering difference left, so mirror the proven one: refresh the
+// encoder's table bindings right before each draw (two driver calls; revisit if profiling shows it matters).
+static void m4syncTables(Enc *enc) {
+	if (!enc->r4) return;
+	[enc->r4 setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+	[enc->r4 setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+}
+
+static void *m4bytes(Enc *enc, int length) {
+	Metal4Frame *m = &enc->ctx->m4;
+	uint64_t need = ((uint64_t) length + 255) & ~(uint64_t) 255;
+	id<MTLBuffer> b = m->bytes[enc->m4slot];
+	if (enc->bytesOffset + need > b.length) {
+		if (!metal4FrameLogged++) fprintf(stderr, "mcopt-metal4: byte staging overflow (%d bytes), binding skipped\n", length);
+		return NULL;
+	}
+	void *p = (uint8_t *) b.contents + enc->bytesOffset;
+	enc->bytesOffset += need;
+	m4resident(enc, b);
+	return p;
+}
+
 void mc_r_pipeline(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLDepthStencilState> depth, int cull, int wireframe,
 	float biasConstant, float biasSlope, int primitive) {
+	if (enc->ctx->m4.enabled) {
+		id<MTL4RenderCommandEncoder> r = enc->r4;
+		if (!pso) m4NilPso++;
+		if (!r) m4NilEnc++;
+		[r setRenderPipelineState:pso];
+		if (depth) [r setDepthStencilState:depth];
+		if (depth && depth.label.length) enc->tlDepthWritten = 1;
+		[r setCullMode:cull ? MTLCullModeBack : MTLCullModeNone];
+		[r setTriangleFillMode:wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+		[r setDepthBias:biasConstant slopeScale:biasSlope clamp:0];
+		enc->primitive = (MTLPrimitiveType) primitive;
+		return;
+	}
 	id<MTLRenderCommandEncoder> r = enc->render;
 	[r setRenderPipelineState:pso];
 	if (depth) [r setDepthStencilState:depth];
@@ -1513,16 +2233,66 @@ void mc_r_pipeline(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLDepthStencilS
 	enc->primitive = (MTLPrimitiveType) primitive;
 }
 
+// MCOPT_BINDLOG=1: the first few buffer-0 bindings of each path (address/offset and, for shared storage, the first four
+// floats the shader will read). Comparing a world draw between the classic and the Metal 4 path finds a wrong binding.
+static int m4BindLog;
+static int m4VbLog;
+static void vblog(const char *path, int index, id<MTLBuffer> buffer, uint64_t offset) {
+	if (!getenv("MCOPT_BINDLOG") || m4VbLog >= 30) return;
+	m4VbLog++;
+	fprintf(stderr, "mcopt-vblog %s: #%d index %d ptr 0x%lx len %lu off %llu\n", path, m4VbLog, index,
+		(unsigned long) buffer.contents, (unsigned long) buffer.length, (unsigned long long) offset);
+}
+static void bindlog(const char *path, int index, id<MTLBuffer> buffer, uint64_t offset, id<MTLTexture> depth) {
+	if (!getenv("MCOPT_BINDLOG") || m4BindLog >= 60) return;
+	// (only world passes: a depth attachment is open; GUI/overlay passes have none, so the sequences line up)
+	if (!depth) return;
+	m4BindLog++;
+	float v[4] = {0};
+	if ((buffer.storageMode == MTLStorageModeShared || buffer.storageMode == MTLStorageModeManaged) && buffer.contents && offset + 16 <= buffer.length)
+		memcpy(v, (uint8_t *) buffer.contents + offset, 16);
+	fprintf(stderr, "mcopt-bindlog %s: #%d index %d ptr 0x%lx len %lu off %llu first4 %.6g %.6g %.6g %.6g\n",
+		path, m4BindLog, index, (unsigned long) buffer.contents, (unsigned long) buffer.length,
+		(unsigned long long) offset, v[0], v[1], v[2], v[3]);
+}
+
 void mc_r_buffer(Enc *enc, int index, id<MTLBuffer> buffer, uint64_t offset) {
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, buffer);
+		if (index > m4MaxBuf) { m4MaxBuf = index; if (m4Log) fprintf(stderr, "mcopt-metal4: buffer bind index %d (table max 30)\n", index); }
+		bindlog("m4", index, buffer, offset, enc->depth);
+		[enc->vt4 setAddress:(buffer.gpuAddress + offset) atIndex:index];
+		[enc->ft4 setAddress:(buffer.gpuAddress + offset) atIndex:index];
+		return;
+	}
+	bindlog("classic", index, buffer, offset, enc->depth);
 	[enc->render setVertexBuffer:buffer offset:offset atIndex:index];
 	[enc->render setFragmentBuffer:buffer offset:offset atIndex:index];
 }
 
 void mc_r_vertex_buffer(Enc *enc, int index, id<MTLBuffer> buffer, uint64_t offset) {
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, buffer);
+		if (index > m4MaxBuf) { m4MaxBuf = index; if (m4Log) fprintf(stderr, "mcopt-metal4: vertex buffer bind index %d (table max 30)\n", index); }
+		vblog("m4", index, buffer, offset);
+		[enc->vt4 setAddress:(buffer.gpuAddress + offset) atIndex:index];
+		return;
+	}
+	vblog("classic", index, buffer, offset);
 	[enc->render setVertexBuffer:buffer offset:offset atIndex:index];
 }
 
+static int m4ByLog;
+static void bylog(const char *path, int index, const void *bytes, int length) {
+	if (!getenv("MCOPT_BINDLOG") || m4ByLog >= 12) return;
+	m4ByLog++;
+	const float *f = (const float *) bytes;
+	fprintf(stderr, "mcopt-bylog %s: #%d index %d len %d first8 %g %g %g %g %g %g %g %g\n", path, m4ByLog, index, length,
+		f[0], f[1], f[2], f[3], length >= 32 ? f[4] : 0, length >= 32 ? f[5] : 0, length >= 32 ? f[6] : 0, length >= 32 ? f[7] : 0);
+}
+
 void mc_r_bytes(Enc *enc, int index, const void *bytes, int length) {
+	bylog(enc->ctx->m4.enabled ? "m4" : "classic", index, bytes, length);
 	// A uniform block's std140 size isn't always a multiple of 16, but the translated MSL struct is (its alignment): bind the
 	// struct's size, zero-padded. Every member keeps its bytes; only the struct's tail padding was outside (Metal API validation:
 	// "has space for N bytes, but argument has a length(N+4..8)").
@@ -1534,11 +2304,52 @@ void mc_r_bytes(Enc *enc, int index, const void *bytes, int length) {
 		bytes = tmp;
 		length = padded;
 	}
+	if (enc->ctx->m4.enabled) {
+		void *p = m4bytes(enc, length);
+		if (!p) return;
+		memcpy(p, bytes, (size_t) length);
+		[enc->vt4 setAddress:(enc->ctx->m4.bytes[enc->m4slot].gpuAddress + (uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents) atIndex:index];
+		[enc->ft4 setAddress:(enc->ctx->m4.bytes[enc->m4slot].gpuAddress + (uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents) atIndex:index];
+		return;
+	}
 	[enc->render setVertexBytes:bytes length:length atIndex:index];
 	[enc->render setFragmentBytes:bytes length:length atIndex:index];
 }
 
 void mc_r_texture(Enc *enc, int index, id<MTLTexture> texture, id<MTLSamplerState> sampler) {
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, texture);
+		if (index > m4MaxTex) { m4MaxTex = index; if (m4Log) fprintf(stderr, "mcopt-metal4: texture bind index %d (table max 31)\n", index); }
+		if (getenv("MCOPT_METAL4_TEXLOG")) {
+			static id seen[32];
+			static int seenCount;
+			int known = 0;
+			for (int i = 0; i < seenCount; i++) if (seen[i] == texture) { known = 1; break; }
+			if (!known && seenCount < 32) {
+				seen[seenCount++] = texture;
+				fprintf(stderr, "mcopt-texlog: bind index %d %lux%lu fmt %lu mips %lu layers %lu\n", index,
+					(unsigned long) texture.width, (unsigned long) texture.height, (unsigned long) texture.pixelFormat,
+					(unsigned long) texture.mipmapLevelCount, (unsigned long) texture.arrayLength);
+			}
+		}
+		if (getenv("MCOPT_METAL4_DUMPTEX") && texture.width * texture.height >= 64 * 64) {
+			int known = 0;
+			for (int i = 0; i < m4DumpCount && i < 4; i++) if (m4DumpTex[i] == texture) known = 1;
+			if (!known && m4DumpCount < 4) {
+				m4DumpTex[m4DumpCount] = [texture retain];  // (debug probe: hold it)
+				fprintf(stderr, "mcopt-metal4: dump candidate %d: %lux%lu fmt %lu index %d\n", m4DumpCount,
+					(unsigned long) texture.width, (unsigned long) texture.height, (unsigned long) texture.pixelFormat, index);
+				m4DumpCount++;
+			}
+		}
+		[enc->vt4 setTexture:texture.gpuResourceID atIndex:index];
+		[enc->ft4 setTexture:texture.gpuResourceID atIndex:index];
+		if (sampler) {
+			[enc->vt4 setSamplerState:sampler.gpuResourceID atIndex:index];
+			[enc->ft4 setSamplerState:sampler.gpuResourceID atIndex:index];
+		}
+		return;
+	}
 	[enc->render setVertexTexture:texture atIndex:index];
 	[enc->render setFragmentTexture:texture atIndex:index];
 	if (sampler) {
@@ -1548,14 +2359,22 @@ void mc_r_texture(Enc *enc, int index, id<MTLTexture> texture, id<MTLSamplerStat
 }
 
 void mc_r_scissor(Enc *enc, int x, int y, int w, int h) {
+	if (enc->ctx->m4.enabled) { [enc->r4 setScissorRect:(MTLScissorRect) {x, y, w, h}]; return; }
 	[enc->render setScissorRect:(MTLScissorRect) {x, y, w, h}];
 }
 
 // A buffer the vertex stage reaches through a GPU address stored in another buffer (bindless) must be made resident.
 void mc_r_use(Enc *enc, id<MTLBuffer> buffer) {
+	if (enc->ctx->m4.enabled) { m4resident(enc, buffer); return; }  // MTL4 has no useResource: residency set instead
 	[enc->render useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
 }
+static int m4IxLog;
 void mc_r_index(Enc *enc, id<MTLBuffer> buffer, int intIndices) {
+	if (getenv("MCOPT_BINDLOG") && m4IxLog < 10) {
+		m4IxLog++;
+		fprintf(stderr, "mcopt-ixlog %s: #%d len %lu int32 %d\n", enc->ctx->m4.enabled ? "m4" : "classic",
+			m4IxLog, (unsigned long) buffer.length, intIndices);
+	}
 	enc->indexBuffer = buffer;
 	enc->indexType = intIndices ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
 	enc->indexSize = intIndices ? 4 : 2;
@@ -1563,13 +2382,26 @@ void mc_r_index(Enc *enc, id<MTLBuffer> buffer, int intIndices) {
 
 static void drawFan(Enc *enc, int firstVertex, int vertexCount, int instances, int firstInstance) {
 	if (vertexCount < 3) return;
+	id<MTLBuffer> ib = enc->ctx->fanIndices;
+	if (enc->ctx->m4.enabled) {
+		m4resident(enc, ib);
+		[enc->r4 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(vertexCount - 2) * 3 indexType:MTLIndexTypeUInt32
+			indexBuffer:ib.gpuAddress indexBufferLength:ib.length instanceCount:instances baseVertex:firstVertex baseInstance:firstInstance];
+		return;
+	}
 	[enc->render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(vertexCount - 2) * 3 indexType:MTLIndexTypeUInt32
-		indexBuffer:enc->ctx->fanIndices indexBufferOffset:0 instanceCount:instances baseVertex:firstVertex baseInstance:firstInstance];
+		indexBuffer:ib indexBufferOffset:0 instanceCount:instances baseVertex:firstVertex baseInstance:firstInstance];
 }
 
 void mc_r_draw(Enc *enc, int vertexCount, int instances, int firstVertex, int firstInstance) {
 	if (enc->primitive == FAN_PRIMITIVE) {
 		drawFan(enc, firstVertex, vertexCount, instances, firstInstance);
+		return;
+	}
+	if (enc->ctx->m4.enabled) {
+		m4Draws++;
+		m4syncTables(enc);
+		[enc->r4 drawPrimitives:enc->primitive vertexStart:firstVertex vertexCount:vertexCount instanceCount:instances baseInstance:firstInstance];
 		return;
 	}
 	[enc->render drawPrimitives:enc->primitive vertexStart:firstVertex vertexCount:vertexCount instanceCount:instances baseInstance:firstInstance];
@@ -1581,6 +2413,18 @@ void mc_r_draw_indexed(Enc *enc, int indexCount, int instances, int firstIndex, 
 		drawFan(enc, baseVertex + firstIndex, indexCount, instances, firstInstance);
 		return;
 	}
+	if (enc->ctx->m4.enabled) {
+		id<MTLBuffer> ib = enc->indexBuffer;
+		if (!ib) return;
+		uint64_t off = (uint64_t) firstIndex * enc->indexSize;
+		m4resident(enc, ib);
+		m4DrawIndexed++;
+		m4syncTables(enc);
+		[enc->r4 drawIndexedPrimitives:enc->primitive indexCount:indexCount indexType:enc->indexType
+			indexBuffer:(ib.gpuAddress + off) indexBufferLength:(NSUInteger) (ib.length - off)
+			instanceCount:instances baseVertex:baseVertex baseInstance:firstInstance];
+		return;
+	}
 	[enc->render drawIndexedPrimitives:enc->primitive indexCount:indexCount indexType:enc->indexType indexBuffer:enc->indexBuffer
 		indexBufferOffset:(NSUInteger) firstIndex * enc->indexSize instanceCount:instances baseVertex:baseVertex baseInstance:firstInstance];
 }
@@ -1588,6 +2432,16 @@ void mc_r_draw_indexed(Enc *enc, int indexCount, int instances, int firstIndex, 
 // params: drawCount × {firstIndex, indexCount, vertexOffset} (VkMultiDrawIndexedInfoEXT layout).
 void mc_r_multi_draw_indexed(Enc *enc, const int *params, int drawCount, int instances, int firstInstance) {
 	for (int i = 0; i < drawCount; i++, params += 3) {
+		if (enc->ctx->m4.enabled) {
+			id<MTLBuffer> ib = enc->indexBuffer;
+			if (!ib) return;
+			uint64_t off = (uint64_t) params[0] * enc->indexSize;
+			m4resident(enc, ib);
+			[enc->r4 drawIndexedPrimitives:enc->primitive indexCount:params[1] indexType:enc->indexType
+				indexBuffer:(ib.gpuAddress + off) indexBufferLength:(NSUInteger) (ib.length - off)
+				instanceCount:instances baseVertex:params[2] baseInstance:firstInstance];
+			continue;
+		}
 		[enc->render drawIndexedPrimitives:enc->primitive indexCount:params[1] indexType:enc->indexType indexBuffer:enc->indexBuffer
 			indexBufferOffset:(NSUInteger) params[0] * enc->indexSize instanceCount:instances baseVertex:params[2] baseInstance:firstInstance];
 	}
@@ -1596,6 +2450,15 @@ void mc_r_multi_draw_indexed(Enc *enc, const int *params, int drawCount, int ins
 // GL-style separate arrays: byte offsets into the index buffer, index counts, base vertices.
 void mc_r_multi_draw_indexed_separate(Enc *enc, const uint64_t *offsets, const int *counts, const int *baseVertices, int drawCount) {
 	for (int i = 0; i < drawCount; i++) {
+		if (enc->ctx->m4.enabled) {
+			id<MTLBuffer> ib = enc->indexBuffer;
+			if (!ib) return;
+			m4resident(enc, ib);
+			[enc->r4 drawIndexedPrimitives:enc->primitive indexCount:counts[i] indexType:enc->indexType
+				indexBuffer:(ib.gpuAddress + offsets[i]) indexBufferLength:(NSUInteger) (ib.length - offsets[i])
+				instanceCount:1 baseVertex:baseVertices[i] baseInstance:0];
+			continue;
+		}
 		[enc->render drawIndexedPrimitives:enc->primitive indexCount:counts[i] indexType:enc->indexType indexBuffer:enc->indexBuffer
 			indexBufferOffset:offsets[i] instanceCount:1 baseVertex:baseVertices[i] baseInstance:0];
 	}
@@ -1604,18 +2467,37 @@ void mc_r_multi_draw_indexed_separate(Enc *enc, const uint64_t *offsets, const i
 // params: drawCount × {firstVertex, vertexCount} (VkMultiDrawInfoEXT layout).
 void mc_r_multi_draw(Enc *enc, const int *params, int drawCount, int instances, int firstInstance) {
 	for (int i = 0; i < drawCount; i++, params += 2) {
+		if (enc->ctx->m4.enabled) {
+			[enc->r4 drawPrimitives:enc->primitive vertexStart:params[0] vertexCount:params[1] instanceCount:instances baseInstance:firstInstance];
+			continue;
+		}
 		[enc->render drawPrimitives:enc->primitive vertexStart:params[0] vertexCount:params[1] instanceCount:instances baseInstance:firstInstance];
 	}
 }
 
 void mc_r_multi_draw_separate(Enc *enc, const int *firsts, const int *counts, int drawCount) {
 	for (int i = 0; i < drawCount; i++) {
+		if (enc->ctx->m4.enabled) {
+			[enc->r4 drawPrimitives:enc->primitive vertexStart:firsts[i] vertexCount:counts[i]];
+			continue;
+		}
 		[enc->render drawPrimitives:enc->primitive vertexStart:firsts[i] vertexCount:counts[i]];
 	}
 }
 
 void mc_r_draw_indexed_indirect(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, int drawCount) {
 	for (int i = 0; i < drawCount; i++) {
+		if (enc->ctx->m4.enabled) {
+			id<MTLBuffer> ib = enc->indexBuffer;
+			if (!ib) return;
+			m4resident(enc, ib);
+			m4resident(enc, buffer);
+			m4DrawIndirect++;
+			m4syncTables(enc);
+			[enc->r4 drawIndexedPrimitives:enc->primitive indexType:enc->indexType indexBuffer:ib.gpuAddress
+				indexBufferLength:ib.length indirectBuffer:(buffer.gpuAddress + offset + (uint64_t) i * 20)];
+			continue;
+		}
 		[enc->render drawIndexedPrimitives:enc->primitive indexType:enc->indexType indexBuffer:enc->indexBuffer indexBufferOffset:0
 			indirectBuffer:buffer indirectBufferOffset:offset + (uint64_t) i * 20];
 	}
@@ -1623,17 +2505,26 @@ void mc_r_draw_indexed_indirect(Enc *enc, id<MTLBuffer> buffer, uint64_t offset,
 
 void mc_r_draw_indirect(Enc *enc, id<MTLBuffer> buffer, uint64_t offset, int drawCount) {
 	for (int i = 0; i < drawCount; i++) {
+		if (enc->ctx->m4.enabled) {
+			m4resident(enc, buffer);
+			[enc->r4 drawPrimitives:enc->primitive indirectBuffer:(buffer.gpuAddress + offset + (uint64_t) i * 16)];
+			continue;
+		}
 		[enc->render drawPrimitives:enc->primitive indirectBuffer:buffer indirectBufferOffset:offset + (uint64_t) i * 16];
 	}
 }
 
 void mc_r_debug_push(Enc *enc, const char *label) {
 	@autoreleasepool {
+		if (enc->ctx->m4.enabled) { [enc->r4 pushDebugGroup:[NSString stringWithUTF8String:label]]; return; }
 		[enc->render pushDebugGroup:[NSString stringWithUTF8String:label]];
 	}
 }
 
-void mc_r_debug_pop(Enc *enc) { [enc->render popDebugGroup]; }
+void mc_r_debug_pop(Enc *enc) {
+	if (enc->ctx->m4.enabled) { [enc->r4 popDebugGroup]; return; }
+	[enc->render popDebugGroup];
+}
 
 // Clears part of a color and/or depth texture by drawing a scissored full-screen triangle (Metal can only clear whole attachments).
 // depth < 0 leaves the depth texture untouched.
@@ -1668,8 +2559,46 @@ void mc_clear_rect(Enc *enc, id<MTLTexture> color, id<MTLTexture> depthTex, floa
 			rp.depthAttachment.loadAction = MTLLoadActionLoad;
 			rp.depthAttachment.storeAction = MTLStoreActionStore;
 		}
-		id<MTLRenderCommandEncoder> re = [cmd(enc) renderCommandEncoderWithDescriptor:rp];
 		struct { float color[4]; float depth; float pad[3]; } c = {{r, g, b, a}, depth < 0 ? 0 : depth, {0}};
+		if (enc->ctx->m4.enabled) {
+			MTL4RenderPassDescriptor *rp4 = [MTL4RenderPassDescriptor new];
+			if (color) {
+				rp4.colorAttachments[0].texture = color;
+				rp4.colorAttachments[0].level = mip;
+				rp4.colorAttachments[0].loadAction = MTLLoadActionLoad;
+				rp4.colorAttachments[0].storeAction = MTLStoreActionStore;
+				m4resident(enc, color);
+			}
+			if (depthTex) {
+				rp4.depthAttachment.texture = depthTex;
+				rp4.depthAttachment.level = mip;
+				rp4.depthAttachment.loadAction = MTLLoadActionLoad;
+				rp4.depthAttachment.storeAction = MTLStoreActionStore;
+				m4resident(enc, depthTex);
+			}
+			if (!enc->vt4) m4tables(enc);
+			enc->r4 = [[m4cmd(enc) renderCommandEncoderWithDescriptor:rp4] retain];
+			[rp4 release];
+			[enc->r4 setViewport:(MTLViewport) {0, 0, (double) (color ? color.width : depthTex ? depthTex.width : w), (double) (color ? color.height : depthTex ? depthTex.height : h), 0, 1}];
+			[enc->r4 setRenderPipelineState:pso];
+			[enc->r4 setDepthStencilState:depth >= 0 ? ctx->depthWrite : ctx->depthKeep];
+			[enc->r4 setScissorRect:(MTLScissorRect) {x, y, w, h}];
+			[enc->r4 setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+			[enc->r4 setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+			void *p = m4bytes(enc, sizeof c);
+			if (p) {
+				memcpy(p, &c, sizeof c);
+				uint64_t addr = enc->ctx->m4.bytes[enc->m4slot].gpuAddress + (uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents;
+				[enc->vt4 setAddress:addr atIndex:0];
+				[enc->ft4 setAddress:addr atIndex:0];
+			}
+			[enc->r4 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[enc->r4 endEncoding];
+			[enc->r4 release];
+			enc->r4 = nil;
+			return;
+		}
+		id<MTLRenderCommandEncoder> re = [cmd(enc) renderCommandEncoderWithDescriptor:rp];
 		[re setRenderPipelineState:pso];
 		[re setDepthStencilState:depth >= 0 ? ctx->depthWrite : ctx->depthKeep];
 		[re setScissorRect:(MTLScissorRect) {x, y, w, h}];
@@ -1683,12 +2612,14 @@ void mc_clear_rect(Enc *enc, id<MTLTexture> color, id<MTLTexture> depthTex, floa
 // ---- surface ----
 
 void mc_layer_configure(Ctx *ctx, CAMetalLayer *layer, int width, int height, int vsync) {
+	if (getenv("MCOPT_METAL4_LOG")) fprintf(stderr, "mcopt-metal4: layer configure %p %dx%d vsync %d\n", (void *) layer, width, height, vsync);
 	layer.device = ctx->device;
 	layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 	layer.framebufferOnly = YES;
 	layer.drawableSize = CGSizeMake(width, height);
 	// vsync: bit 0 = display sync; bits 8-15 = maximumDrawableCount (0 = the default, 3; -Dmcopt.metal.drawables)
 	layer.displaySyncEnabled = (vsync & 1) != 0;
+	if (getenv("MCOPT_METAL4_SYNC")) layer.displaySyncEnabled = YES;  // (diagnosis: force display sync)
 	int drawables = (vsync >> 8) & 0xff;
 	layer.maximumDrawableCount = drawables == 2 || drawables == 3 ? drawables : 3;
 }
@@ -1699,7 +2630,7 @@ void mc_layer_configure(Ctx *ctx, CAMetalLayer *layer, int width, int height, in
 // full and are dropped before the copy, as the compositor would have dropped them. The refresh grid comes from a display
 // link on the main display (presented handlers report no presentedTime on some displays, the rig's among them). The lead
 // is the measured encode-to-GPU-done time of presented frames plus the caller's margin for the compositor's latch.
-static _Atomic double nextRefresh, refreshPeriod, gpuLatency;
+static _Atomic double nextRefresh, refreshPeriod;
 static double pacedFor, lastPace, frameInterval;
 
 #pragma clang diagnostic push
@@ -1788,12 +2719,135 @@ void mc_sleep_precise(int64_t ns) {
 
 id<CAMetalDrawable> mc_layer_next(CAMetalLayer *layer) {
 	@autoreleasepool {
-		return [[layer nextDrawable] retain];
+		id<CAMetalDrawable> d = [[layer nextDrawable] retain];
+		if (getenv("MCOPT_METAL4_LOG")) {
+			static double last;
+			double now = CACurrentMediaTime();
+			if (now - last >= 1.0) {
+				last = now;
+				fprintf(stderr, "mcopt-metal4: layer next %p -> drawable %p %lux%lu\n", (void *) layer, (void *) d,
+					(unsigned long) (d ? d.texture.width : 0), (unsigned long) (d ? d.texture.height : 0));
+			}
+		}
+		return d;
 	}
 }
 
 // Draws src into the drawable (flipped back to top-down) and schedules the present on the current command buffer.
 void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
+	if (enc->ctx->m4.enabled) {
+		endBlit(enc);
+		endRender(enc);
+		@autoreleasepool {
+			MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+			rp.colorAttachments[0].texture = drawable.texture;
+			// MCOPT_METAL4_PRESENT_TEST=1: clear the drawable green. Green on screen proves this pass executes; if the screen
+			// keeps the old content, the pass never runs (and the red is the stale frame).
+			if (getenv("MCOPT_METAL4_PRESENT_TEST")) {
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 0, 1);
+			} else {
+				rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			}
+			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			rp.renderTargetWidth = drawable.texture.width;
+			rp.renderTargetHeight = drawable.texture.height;
+			m4resident(enc, src);
+			m4resident(enc, drawable.texture);
+			if (!enc->vt4) m4tables(enc);
+			id<MTL4CommandBuffer> pcb = m4cmd(enc);
+			if (m4Log) fprintf(stderr, "mcopt-metal4: present pass into cb %p (drawable %p)\n", (void *) pcb, (void *) drawable);
+			id<MTL4RenderCommandEncoder> r = [pcb renderCommandEncoderWithDescriptor:rp];
+			if (m4Log) fprintf(stderr, "mcopt-metal4: present encoder %p (drawable fmt %lu) pass fmt %lu\n",
+				(void *) r, (unsigned long) drawable.texture.pixelFormat, (unsigned long) rp.colorAttachments[0].texture.pixelFormat);
+			[rp release];
+			if (!r) { fprintf(stderr, "mcopt-metal4: no encoder for the present pass (drawable %lux%lu)\n", (unsigned long) drawable.texture.width, (unsigned long) drawable.texture.height); return; }
+			[r setViewport:(MTLViewport) {0, 0, drawable.texture.width, drawable.texture.height, 0, 1}];
+			[r setScissorRect:(MTLScissorRect) {0, 0, drawable.texture.width, drawable.texture.height}];
+			[r setRenderPipelineState:enc->ctx->present];
+			[enc->ft4 setTexture:src.gpuResourceID atIndex:0];
+			[enc->ft4 setSamplerState:enc->ctx->presentSampler.gpuResourceID atIndex:0];
+			[r setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+			[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			// MCOPT_METAL4_TESTDRAW=1: a solid blue full-screen triangle *after* the present draw. Blue on screen proves an
+			// MTL4 encoder's draw reaches the drawable; the frame texture (red clear) then proves the game's draws don't.
+			const char *tdv = getenv("MCOPT_METAL4_TESTDRAW");
+			if (tdv && (!strcmp(tdv, "1") || !strcmp(tdv, "3"))) {
+				static id<MTLRenderPipelineState> testPso;
+				if (!testPso) testPso = ctxTestPso(enc->ctx, drawable.texture.pixelFormat);
+				if (testPso) {
+					// mode 3 animates the colour per frame: two captures that differ prove the window is updating.
+					float anim = (tdv && !strcmp(tdv, "3")) ? (float) (m4Frames & 0xff) / 255.0f : 0.0f;
+					struct { float color[4]; float depth; float pad[3]; } c = {{anim, 0, 1.0f - anim, 1}, 0, {0}};
+					void *p = m4bytes(enc, sizeof c);
+					if (p) {
+						memcpy(p, &c, sizeof c);
+						uint64_t addr = enc->ctx->m4.bytes[enc->m4slot].gpuAddress + ((uint8_t *) p - (uint8_t *) enc->ctx->m4.bytes[enc->m4slot].contents);
+						[enc->vt4 setAddress:addr atIndex:0];
+						[enc->ft4 setAddress:addr atIndex:0];
+					}
+					[r setRenderPipelineState:testPso];
+					[r setArgumentTable:enc->vt4 atStages:MTLRenderStageVertex];
+					[r setArgumentTable:enc->ft4 atStages:MTLRenderStageFragment];
+					[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+			}
+			[r endEncoding];
+			if (m4probeWanted() && (m4Presents % 240) == 0 && (src.pixelFormat == MTLPixelFormatRGBA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm)) {
+				int pw = m4probeDump() ? 512 : 32, ph = m4probeDump() ? 288 : 32;
+				if ((int) src.width < pw || (int) src.height < ph) { pw = (int) src.width & ~1; ph = (int) src.height & ~1; }
+				if (!m4probeBuf) m4probeBuf = [enc->ctx->device newBufferWithLength:512 * 288 * 4 options:MTLResourceStorageModeShared];
+				m4resident(enc, m4probeBuf);
+				@autoreleasepool {
+					id<MTL4ComputeCommandEncoder> c = [m4cmd(enc) computeCommandEncoder];
+					[c fillBuffer:m4probeBuf range:NSMakeRange(0, (NSUInteger) pw * 4 * ph) value:0xAB];  // (if the copy fails, the dump is uniformly 0xAB)
+					[c copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger) (src.width / 2) - pw / 2, (NSUInteger) (src.height / 2) - ph / 2, 0)
+						sourceSize:MTLSizeMake(pw, ph, 1) toBuffer:m4probeBuf destinationOffset:0 destinationBytesPerRow:pw * 4 destinationBytesPerImage:pw * 4 * ph];
+					[c endEncoding];
+				}
+				m4probePending = 1;
+			}
+			if (m4probeDump() && m4lastPassTarget && (m4Presents % 240) == 0) {
+				int pw = 512, ph = 288;
+				if ((int) m4lastPassTarget.width < pw || (int) m4lastPassTarget.height < ph) { pw = (int) m4lastPassTarget.width & ~1; ph = (int) m4lastPassTarget.height & ~1; }
+				if (!m4passBuf) m4passBuf = [enc->ctx->device newBufferWithLength:512 * 288 * 4 options:MTLResourceStorageModeShared];
+				m4resident(enc, m4passBuf);
+				@autoreleasepool {
+					id<MTL4ComputeCommandEncoder> c = [m4cmd(enc) computeCommandEncoder];
+					[c copyFromTexture:m4lastPassTarget sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger) (m4lastPassTarget.width / 2) - pw / 2, (NSUInteger) (m4lastPassTarget.height / 2) - ph / 2, 0)
+						sourceSize:MTLSizeMake(pw, ph, 1) toBuffer:m4passBuf destinationOffset:0 destinationBytesPerRow:pw * 4 destinationBytesPerImage:pw * 4 * ph];
+					[c endEncoding];
+				}
+				m4passPending = 1;
+			}
+			if (enc->presentDrawable) [enc->presentDrawable release];
+			if (enc->presentSrc) [(id) enc->presentSrc release];
+			enc->presentDrawable = [drawable retain];
+			enc->presentSrc = [(id) src retain];
+			enc->presentEncodedAt = CACurrentMediaTime();
+			m4Presents++;
+			if (m4Log >= 2 || (m4Log && m4Presents <= 3)) fprintf(stderr, "mcopt-metal4: present #%ld src %p drawable %p %lux%lu\n", m4Presents, (void *) src, (void *) drawable.texture, (unsigned long) drawable.texture.width, (unsigned long) drawable.texture.height);
+			if (m4Log && m4Presents <= 3) fprintf(stderr, "mcopt-metal4: present #%ld drawable %lux%lu fmt %lu src %lux%lu fmt %lu\n", m4Presents,
+				(unsigned long) drawable.texture.width, (unsigned long) drawable.texture.height, (unsigned long) drawable.texture.pixelFormat,
+				(unsigned long) src.width, (unsigned long) src.height, (unsigned long) src.pixelFormat);
+			m4stats();
+		}
+		paceWatch(drawable);
+		return;
+	}
+	Present4 *p4 = &enc->ctx->present4;
+	if (p4->enabled) {  // Metal 4: stash the drawable; mc_enc_commit encodes and submits the copy pass right after the frame
+		endBlit(enc);
+		endRender(enc);
+		if (enc->presentDrawable) [enc->presentDrawable release];  // (a present that was never committed)
+		if (enc->presentSrc) [(id) enc->presentSrc release];
+		enc->presentDrawable = [drawable retain];
+		enc->presentSrc = [(id) src retain];  // used at commit time, after this call returns: hold it until the copy is submitted
+		enc->presentEncodedAt = CACurrentMediaTime();
+		enc->presentPending = 1;
+		paceWatch(drawable);
+		return;
+	}
 	endBlit(enc);
 	endRender(enc);
 	@autoreleasepool {
@@ -1806,6 +2860,27 @@ void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 		[r setFragmentTexture:src atIndex:0];
 		[r setFragmentSamplerState:enc->ctx->presentSampler atIndex:0];
 		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		// Control for the Metal 4 animated-present test: the same animated solid draw through the classic encoder.
+		const char *tdc = getenv("MCOPT_METAL4_TESTDRAW");
+		if (tdc && !strcmp(tdc, "3")) {
+			static id<MTLRenderPipelineState> ctrlPso;
+			static MTLPixelFormat ctrlFmt;
+			static unsigned long ctrlFrames;
+			if (!ctrlPso || ctrlFmt != drawable.texture.pixelFormat) {
+				ctrlFmt = drawable.texture.pixelFormat;
+				MTLRenderPipelineDescriptor *cpd = [[MTLRenderPipelineDescriptor new] autorelease];
+				cpd.vertexFunction = [[enc->ctx->builtins newFunctionWithName:@"clear_vs"] autorelease];
+				cpd.fragmentFunction = [[enc->ctx->builtins newFunctionWithName:@"clear_fs"] autorelease];
+				cpd.colorAttachments[0].pixelFormat = ctrlFmt;
+				ctrlPso = [enc->ctx->device newRenderPipelineStateWithDescriptor:cpd error:nil];
+			}
+			float anim = (float) (ctrlFrames++ & 0xff) / 255.0f;
+			struct { float color[4]; float depth; float pad[3]; } c = {{anim, 0, 1.0f - anim, 1}, 0, {0}};
+			[r setRenderPipelineState:ctrlPso];
+			[r setVertexBytes:&c length:sizeof c atIndex:0];
+			[r setFragmentBytes:&c length:sizeof c atIndex:0];
+			[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
 		[r endEncoding];
 		double encodedAt = CACurrentMediaTime();
 		[cmd(enc) addCompletedHandler:^(id<MTLCommandBuffer> b) { gpuLatency += (CACurrentMediaTime() - encodedAt - gpuLatency) * 0.1; }];

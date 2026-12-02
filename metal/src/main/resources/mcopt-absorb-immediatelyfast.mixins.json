@@ -1,0 +1,8 @@
+{
+	"required": true,
+	"package": "mcopt.metal.absorb.immediatelyfast.mixin",
+	"plugin": "mcopt.metal.absorb.immediatelyfast.ImmediatelyFastMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": ["RenderTypeGroupMixin", "ScissorStateMixin"],
+	"injectors": { "defaultRequire": 0 }
+}

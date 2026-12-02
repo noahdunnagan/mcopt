@@ -1,0 +1,14 @@
+{
+	"required": true,
+	"package": "mcopt.metal.absorb.badoptimizations.mixin",
+	"plugin": "mcopt.metal.absorb.badoptimizations.BadOptimizationsMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"DebugRendererMixin",
+		"ToastManagerMixin",
+		"AbstractClientPlayerMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}

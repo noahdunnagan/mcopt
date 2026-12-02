@@ -1,0 +1,13 @@
+{
+	"required": false,
+	"package": "mcopt.metal.absorb.krypton.mixin",
+	"plugin": "mcopt.metal.absorb.krypton.KryptonMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"Varint21FrameDecoderMixin",
+		"CompressionDecoderMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}

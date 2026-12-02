@@ -1,0 +1,13 @@
+{
+	"required": false,
+	"package": "mcopt.metal.absorb.moreculling.mixin",
+	"plugin": "mcopt.metal.absorb.moreculling.MoreCullingMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"WeatherRainMixin",
+		"SignTextMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}

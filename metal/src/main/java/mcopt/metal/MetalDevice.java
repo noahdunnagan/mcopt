@@ -48,12 +48,20 @@ final class MetalDevice implements GpuDeviceBackend {
 	private final DeviceInfo info;
 
 	MetalDevice() throws BackendCreationException {
+		// The Metal 4 present path is opt-in (-Dmcopt.metal4=true); the classic in-frame present is the default until the
+		// whole frame is ported to one MTL4 command buffer.
+		mcopt.metal.DebugState.start();  // (diagnosis only, -Dmcopt.debug.screen; after the classpath is up, not from preLaunch)
+		if (Boolean.parseBoolean(System.getProperty("mcopt.metal4.frame", "false"))) Native.metal4FrameOn();  // stage 2: whole frame
+		if (Boolean.parseBoolean(System.getProperty("mcopt.metal4", "false"))) Native.metal4On();
+		else Native.metal4Off();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long name = stack.nmalloc(1, 256), err = stack.nmalloc(1, 1024);
 			this.ctx = Native.create(name, 256, err, 1024);
 			if (this.ctx == 0) throw new BackendCreationException("Metal unavailable: " + MemoryUtil.memUTF8(err), BackendCreationException.Reason.PLATFORM_ERROR);
+			// F3's driver line names the API path the backend actually submits with: Metal 4 once the present pass runs on
+			// the MTL4 queue (native), Metal 3 otherwise (older macOS, MCOPT_METAL4=0, or no Metal 4 family).
 			this.info = new DeviceInfo(
-				MemoryUtil.memUTF8(name), "Apple", "Metal 3 (mcopt)", true, "Metal", 1.0F,
+				MemoryUtil.memUTF8(name), "Apple", Native.metal4(this.ctx) ? "Metal 4 (mcopt)" : "Metal 3 (mcopt)", true, "Metal", 1.0F,
 				new DeviceLimits(16, 256, 16384, Native.maxBufferLength(this.ctx), Integer.MAX_VALUE, 8, Integer.MAX_VALUE),
 				// Every multi-draw form is a native loop of Metal draws, so all of them are "supported".
 				new DeviceFeatures(true, true, true, true, true, true, true, true),

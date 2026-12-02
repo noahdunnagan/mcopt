@@ -1,0 +1,13 @@
+{
+	"required": true,
+	"package": "mcopt.metal.absorb.ferritecore.mixin",
+	"plugin": "mcopt.metal.absorb.ferritecore.FerriteCoreMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"StateHolderMixin",
+		"StateDefinitionMixin"
+	],
+	"injectors": {
+		"defaultRequire": 0
+	}
+}
